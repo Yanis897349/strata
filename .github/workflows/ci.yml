@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Identify Markdown-only pull requests
+        if: github.event_name == 'pull_request'
+        id: scope
+        run: |
+          # The first parent of the PR merge commit is the base branch.
+          if git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)**/*.md'; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up the pinned toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Check documentation and repository files
+        if: steps.scope.outputs.docs_only == 'true'
+        run: cargo verify --repo
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: &full steps.scope.outputs.docs_only != 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        if: *full
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+
+      - name: Check dependencies
+        if: *full
+        run: cargo deny --workspace --locked check advisories sources
+
+      - name: Build and test
+        if: *full
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libfontconfig-dev libwayland-dev \
+            libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+          cargo verify
+
+      - name: Check missing and unreachable display servers
+        if: *full
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+          for session in 'DISPLAY=' 'DISPLAY=:99999' 'WAYLAND_DISPLAY=/missing/strata-test' 'WAYLAND_SOCKET=99999'; do
+            status=0
+            output=$(env "$session" timeout 10s target/debug/strata 2>&1) || status=$?
+            test "$status" = 1
+            grep -Fq "Wayland or X11" <<< "$output"
+          done

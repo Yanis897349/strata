@@ -1,0 +1,57 @@
+/target/
+/.local/
+.DS_Store
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+
+# Keep studies, experiment outputs and model artifacts outside the checkout.
+/data/
+/datasets/
+/artifacts/
+/checkpoints/
+/runs/
+/weights/
+
+# Match mixed-case extensions even when Git runs on a case-sensitive volume.
+# Medical images and pixel data
+[dD][iI][cC][oO][mM][dD][iI][rR]
+*.[dD][cC][mM]
+*.[dD][cC][mM].[gG][zZ]
+*.[dD][iI][cC][oO][mM]
+*.[dD][iI][cC][oO][mM].[gG][zZ]
+*.[iI][mM][aA]
+*.[nN][iI][iI]
+*.[nN][iI][iI].[gG][zZ]
+*.[nN][rR][rR][dD]
+*.[mM][hH][aA]
+*.[mM][hH][dD]
+*.[rR][aA][wW]
+
+# Images
+*.[pP][nN][gG]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[bB][mM][pP]
+*.[wW][eE][bB][pP]
+
+# Arrays, datasets and model artifacts
+*.[nN][pP][yY]
+*.[nN][pP][zZ]
+*.[hH]5
+*.[hH][dD][fF]5
+*.[pP][aA][rR][qQ][uU][eE][tT]
+*.[pP][tT]
+*.[pP][tT][hH]
+*.[cC][kK][pP][tT]
+*.[oO][nN][nN][xX]
+*.[tT][fF][lL][iI][tT][eE]
+*.[gG][gG][uU][fF]
+*.[sS][aA][fF][eE][tT][eE][nN][sS][oO][rR][sS]
+*.[mM][lL][mM][oO][dD][eE][lL]
+*.[mM][lL][mM][oO][dD][eE][lL][cC]
+*.[mM][lL][pP][aA][cC][kK][aA][gG][eE]
