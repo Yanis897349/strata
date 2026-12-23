@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 178" fill="none" stroke="white" stroke-linejoin="round">
+  <defs>
+    <pattern id="mesh" width="3" height="3" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r=".55" fill="white" stroke="none"/>
+    </pattern>
+    <g id="lung">
+      <path d="M126 55C116 35 104 42 96 54Q78 80 81 128C91 123 98 118 112 120Q125 122 125 111Z"
+            fill="url(#mesh)" fill-opacity=".54" stroke-opacity=".2"/>
+      <path d="M130 68Q115 74 108 89L102 110M115 79L104 82 97 91M112 83L113 101M109 87L100 96" opacity=".4" stroke-width="1.5"/>
+      <path d="M78 134Q96 117 114 121L125 124" opacity=".65" stroke-width="1.5"/>
+    </g>
+  </defs>
+  <use href="#lung"/>
+  <use href="#lung" transform="translate(260 0) scale(-1 1)"/>
+</svg>

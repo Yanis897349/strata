@@ -23,8 +23,9 @@ The first build downloads dependencies. The app runs without a network
 connection, account, dataset or model weights.
 
 Choose **Test pattern** to try the viewer on a generated 12-bit image. Drag
-right to widen the window, scroll to zoom and press `R` to reset. See the
-[viewer guide](docs/viewer.md) for controls, supported files and limits.
+right to widen the window, scroll to zoom and press `R` to reset. Press
+`?` for shortcuts or see the [viewer guide](docs/viewer.md) for controls,
+supported files and limits.
 The [dataset review](docs/datasets.md) covers available collections and
 their suitability for future research.
 

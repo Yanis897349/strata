@@ -1,6 +1,10 @@
 mod camera;
 mod controls;
 mod decorations;
+mod film;
+mod inspector;
+mod shortcuts;
+mod skeleton;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -26,12 +30,18 @@ use camera::{Camera, Viewport};
 
 gpui::actions!(strata, [CloseWindow, Quit, NextControl, PreviousControl]);
 
-#[derive(Clone, Copy, PartialEq, gpui::Action)]
+const OPENING_CONTEXT: &str = "Opening";
+const SHORTCUTS_CONTEXT: &str = "Shortcuts";
+const WINDOW_STEP: f64 = 0.01;
+
+#[derive(Clone, Copy, PartialEq, Eq, gpui::Action)]
 #[action(namespace = strata, no_json)]
 enum Command {
     Open,
     Pattern,
-    Clear,
+    CloseImage,
+    CancelOpen,
+    CloseShortcuts,
     WindowLevel,
     Pan,
     ZoomIn,
@@ -42,11 +52,38 @@ enum Command {
     Original,
     FullRange,
     Reset,
+    Adjust(WindowStep),
+    Inspector,
+    Shortcuts,
+    ReduceMotion,
 }
 
-#[derive(Clone, Copy, PartialEq, gpui::Action)]
+#[derive(Clone, Copy, PartialEq, Eq, gpui::Action)]
 #[action(namespace = strata, no_json)]
-struct Nudge(Point<f32>);
+enum WindowStep {
+    Narrow,
+    Widen,
+    Lower,
+    Raise,
+}
+
+impl WindowStep {
+    fn direction(self) -> Point<f32> {
+        match self {
+            Self::Narrow => point(-1., 0.),
+            Self::Widen => point(1., 0.),
+            Self::Lower => point(0., 1.),
+            Self::Raise => point(0., -1.),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, gpui::Action)]
+#[action(namespace = strata, no_json)]
+enum ScrollInspector {
+    PageUp,
+    PageDown,
+}
 
 pub fn install(cx: &mut App) {
     use Command::*;
@@ -58,7 +95,7 @@ pub fn install(cx: &mut App) {
     cx.bind_keys(
         [
             (open, Open),
-            ("escape", Clear),
+            ("escape", CloseImage),
             ("w", WindowLevel),
             ("p", Pan),
             ("=", ZoomIn),
@@ -70,18 +107,25 @@ pub fn install(cx: &mut App) {
             ("0", Original),
             ("a", FullRange),
             ("r", Reset),
+            ("d", Inspector),
+            ("?", Shortcuts),
+            ("m", ReduceMotion),
         ]
         .map(|(key, command)| KeyBinding::new(key, command, None)),
     );
     cx.bind_keys([
+        KeyBinding::new("escape", CancelOpen, Some(OPENING_CONTEXT)),
+        KeyBinding::new("escape", CloseShortcuts, Some(SHORTCUTS_CONTEXT)),
         KeyBinding::new(close, CloseWindow, None),
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new("tab", NextControl, None),
         KeyBinding::new("shift-tab", PreviousControl, None),
-        KeyBinding::new("left", Nudge(point(-1., 0.)), None),
-        KeyBinding::new("right", Nudge(point(1., 0.)), None),
-        KeyBinding::new("up", Nudge(point(0., -1.)), None),
-        KeyBinding::new("down", Nudge(point(0., 1.)), None),
+        KeyBinding::new("pageup", ScrollInspector::PageUp, None),
+        KeyBinding::new("pagedown", ScrollInspector::PageDown, None),
+        KeyBinding::new("left", WindowStep::Narrow, None),
+        KeyBinding::new("right", WindowStep::Widen, None),
+        KeyBinding::new("up", WindowStep::Raise, None),
+        KeyBinding::new("down", WindowStep::Lower, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([
@@ -89,7 +133,7 @@ pub fn install(cx: &mut App) {
         Menu::new("File").items([
             Open.menu_item(),
             Pattern.menu_item(),
-            Clear.menu_item(),
+            CloseImage.menu_item(),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ]),
@@ -106,6 +150,10 @@ pub fn install(cx: &mut App) {
             Original.menu_item(),
             FullRange.menu_item(),
             Reset.menu_item(),
+            MenuItem::separator(),
+            Inspector.menu_item(),
+            Shortcuts.menu_item(),
+            ReduceMotion.menu_item(),
         ]),
     ]);
 }
@@ -180,21 +228,33 @@ impl Study {
 
     fn move_by(&mut self, delta: Point<Pixels>) {
         match self.tool {
-            Tool::WindowLevel => {
-                self.requested.window = self.frame.source.adjust_window(
-                    self.requested.window,
-                    delta.x.to_f64() / 300.,
-                    -delta.y.to_f64() / 300.,
-                );
-            }
+            Tool::WindowLevel => self.adjust(delta.x.to_f64() / 300., -delta.y.to_f64() / 300.),
             Tool::Pan => self.camera.pan(delta, self.viewport.get()),
         }
     }
 
-    fn nudge(&mut self, direction: Point<f32>) {
-        self.drag = None;
-        let step = if self.tool == Tool::Pan { 24. } else { 3. };
-        self.move_by(direction.map(|d| px(d * step)));
+    fn adjust(&mut self, width: f64, level: f64) {
+        self.requested.window =
+            self.frame
+                .source
+                .adjust_window(self.requested.window, width, level);
+    }
+
+    fn step_window(&mut self, step: WindowStep) {
+        let direction = step.direction();
+        self.adjust(
+            f64::from(direction.x) * WINDOW_STEP,
+            -f64::from(direction.y) * WINDOW_STEP,
+        );
+    }
+
+    fn nudge(&mut self, step: WindowStep) {
+        match self.tool {
+            Tool::WindowLevel => self.step_window(step),
+            Tool::Pan => self
+                .camera
+                .pan(step.direction().map(|d| px(d * 24.)), self.viewport.get()),
+        }
     }
 
     fn zoom_center(&mut self, factor: f32) {
@@ -212,6 +272,15 @@ enum Screen {
     Failed(Problem),
 }
 
+impl Screen {
+    fn study(&self) -> Option<&Study> {
+        match self {
+            Self::Ready(study) => Some(study),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Problem {
     Image(imaging::Error),
@@ -219,10 +288,20 @@ enum Problem {
     Upload,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Notice {
+    Cancelled,
+    PickerUnavailable,
+    Motion,
+}
+
 pub struct Viewer {
     focus: FocusHandle,
     screen: Screen,
-    notice: Option<&'static str>,
+    inspector: inspector::Inspector,
+    shortcuts: bool,
+    hovered: Option<Command>,
+    notice: Option<Notice>,
     picker: Option<Task<()>>,
     // The running worker owns this token until its UI callback. Dropping
     // a task alone cannot stop synchronous work already in progress.
@@ -244,6 +323,9 @@ impl Viewer {
         Self {
             focus,
             screen: Screen::Empty,
+            inspector: inspector::Inspector::new(cx),
+            shortcuts: false,
+            hovered: None,
             notice: None,
             picker: None,
             active: None,
@@ -254,6 +336,9 @@ impl Viewer {
         if self.picker.is_some() {
             return;
         }
+        // Dismissing a second picker must not claim that the existing load was
+        // cancelled, even if its worker finishes while the picker is open.
+        let opening = matches!(self.screen, Screen::Opening(_));
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -266,8 +351,9 @@ impl Viewer {
                 this.picker = None;
                 match result {
                     Ok(Ok(Some(paths))) if !paths.is_empty() => this.open_paths(&paths, cx),
-                    Ok(Ok(_)) => this.notice = Some("Open cancelled"),
-                    _ => this.notice = Some("Picker unavailable. Drop a local file instead."),
+                    Ok(Ok(_)) if opening => return,
+                    Ok(Ok(_)) => this.notice = Some(Notice::Cancelled),
+                    _ => this.notice = Some(Notice::PickerUnavailable),
                 }
                 cx.notify();
             });
@@ -295,6 +381,9 @@ impl Viewer {
 
     fn replace(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.notice = None;
+        self.inspector.reset_scroll();
+        self.shortcuts = false;
+        self.hovered = None;
         self.cancel_work();
         if let Screen::Ready(study) = std::mem::replace(&mut self.screen, screen) {
             cx.drop_image(study.frame.texture, None);
@@ -379,45 +468,80 @@ impl Viewer {
         cx.notify();
     }
 
+    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Study)) {
+        self.update_study(cx, |study| {
+            study.drag = None;
+            change(study);
+        });
+    }
+
     fn command(&mut self, command: &Command, window: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
-        let apply: fn(&mut Study) = match command {
-            Open => {
+        let opening = matches!(self.screen, Screen::Opening(_));
+        // A stale action from the previous frame must not affect its replacement.
+        let available = match command {
+            Open | Pattern | ReduceMotion => true,
+            Shortcuts => !opening,
+            CloseShortcuts => self.shortcuts,
+            CancelOpen => opening,
+            CloseImage => !opening && !self.shortcuts,
+            _ => !self.shortcuts && matches!(self.screen, Screen::Ready(_)),
+        };
+        if !available {
+            return;
+        }
+        match *command {
+            Open | Shortcuts | CloseShortcuts => {
+                self.end_drag(cx);
+                self.shortcuts = *command == Shortcuts && !self.shortcuts;
+                self.hovered = None;
                 self.focus.focus(window, cx);
-                return self.choose(cx);
+                if *command == Open {
+                    self.choose(cx);
+                }
+                cx.notify();
             }
             Pattern => {
                 self.focus.focus(window, cx);
-                return self.begin(Input::Pattern, cx);
+                self.begin(Input::Pattern, cx);
             }
-            Clear => {
-                self.focus.focus(window, cx);
-                let cancelled = matches!(self.screen, Screen::Opening(_));
-                self.select(Screen::Empty, cx);
-                if cancelled {
-                    self.notice = Some("Open cancelled");
+            ReduceMotion => {
+                let reduce = !cx.reduce_motion();
+                cx.set_reduce_motion(reduce);
+                if !opening {
+                    self.notice = Some(Notice::Motion);
                 }
-                return;
             }
-            WindowLevel => |s| s.tool = Tool::WindowLevel,
-            Pan => |s| s.tool = Tool::Pan,
-            ZoomIn => |s| s.zoom_center(1.25),
-            ZoomOut => |s| s.zoom_center(0.8),
-            Fit => |s| s.camera = Camera::default(),
-            Actual => |s| s.camera.actual_pixels(),
-            Invert => |s| s.requested.inverted ^= true,
-            Original => |s| s.requested.window = s.frame.source.original.window,
-            FullRange => |s| s.requested.window = s.frame.source.full_range,
-            Reset => |s| {
+            Inspector => {
+                self.end_drag(cx);
+                self.notice = None;
+                self.inspector.release_focus(&self.focus, window, cx);
+                self.inspector.visible = Some(!self.layout(window).inspector);
+                cx.notify();
+            }
+            CloseImage | CancelOpen => {
+                self.focus.focus(window, cx);
+                self.select(Screen::Empty, cx);
+                if opening {
+                    self.notice = Some(Notice::Cancelled);
+                }
+            }
+            WindowLevel => self.edit(cx, |s| s.tool = Tool::WindowLevel),
+            Pan => self.edit(cx, |s| s.tool = Tool::Pan),
+            ZoomIn => self.edit(cx, |s| s.zoom_center(1.25)),
+            ZoomOut => self.edit(cx, |s| s.zoom_center(0.8)),
+            Fit => self.edit(cx, |s| s.camera = Camera::default()),
+            Actual => self.edit(cx, |s| s.camera.actual_pixels()),
+            Invert => self.edit(cx, |s| s.requested.inverted ^= true),
+            Original => self.edit(cx, |s| s.requested.window = s.frame.source.original.window),
+            FullRange => self.edit(cx, |s| s.requested.window = s.frame.source.full_range),
+            Adjust(step) => self.edit(cx, |s| s.step_window(step)),
+            Reset => self.edit(cx, |s| {
                 s.camera = Camera::default();
                 s.requested = s.frame.source.original;
                 s.tool = Tool::WindowLevel;
-            },
-        };
-        self.update_study(cx, |study| {
-            study.drag = None;
-            apply(study);
-        });
+            }),
+        }
     }
 
     fn drag_start(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,9 +573,8 @@ impl Viewer {
     }
 
     fn zoom(&mut self, factor: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
-        self.update_study(cx, |study| {
-            study.drag = None;
-            study.camera.zoom_at(factor, anchor, study.viewport.get());
+        self.edit(cx, |study| {
+            study.camera.zoom_at(factor, anchor, study.viewport.get())
         });
     }
 

@@ -6,10 +6,13 @@ the steps at either end of the ramp merge. Press `R` to recover the original
 display. The target is for trying the controls. It does not calibrate a monitor.
 
 Choose **Open image** or drop one local file into the window. The file extension
-doesn't matter. Cancelling the picker leaves the current view intact. Selecting
-a replacement clears the old image immediately, even if the new one fails.
-During opening, **Cancel** or `Esc` dismisses the request. A read or codec
-already running may take time to return.
+doesn't matter. Cancelling the file picker preserves the current view and
+lets any earlier load continue. Selecting a replacement clears the old image
+immediately, even if the new one fails.
+
+While an image opens, gray placeholders reserve space for the image and
+controls. Choose **Cancel** or press `Esc` in the viewer to dismiss the load.
+A read or codec already running may take time to return.
 
 **Research only.** Strata makes no quality assessment or diagnostic findings.
 The viewer keeps no study library, creates no thumbnails on disk and leaves
@@ -22,7 +25,7 @@ control. An image may contain identifying text in the pixels.
 | Action | Pointer or keyboard |
 | --- | --- |
 | Open a file | `Ctrl+O` or `⌘O` |
-| Adjust window and level | `W`, then drag right to widen or up to raise the level. Arrow keys adjust the same axes in steps of 1% of the current width. |
+| Adjust window and level | `W`, then drag right to widen or up to raise the level. Arrow keys adjust the same axes in steps of 1% of the current width. The inspector’s **−** and **+** buttons make the same adjustments in either tool. |
 | Pan | `P`, then drag or use the arrow keys. |
 | Zoom | Scroll or pinch over the image. `+`, `=` and `-` zoom around the center. |
 | Fit | `F` centers the image and keeps it fitted as the window resizes. Grayscale settings stay in place. |
@@ -31,14 +34,27 @@ control. An image may contain identifying text in the pixels.
 | Original | `0` restores the opening window and curve while keeping the inversion setting. |
 | Full range | `A` stretches the lowest and highest non-padding values in this image to the ends of the grayscale ramp. A single intensity maps to mid-gray. |
 | Reset | `R` restores fit, the opening grayscale settings and the window/level tool. |
+| Show or hide the inspector | `D` |
+| Show keyboard shortcuts | `?` opens the guide. Press `?` or `Esc` to return to the same view. |
+| Reduce motion | Press `M` or use the switch in **Shortcuts** to keep the opening illustration and loading placeholders still and skip transitions for this session. |
 | Close image | `Esc` returns to the opening screen. |
 | Close window | `Ctrl+W` or `⌘W` quits the app. |
 
 Use `Tab` and `Shift+Tab` to move between buttons. Press `Enter` or `Space`
-to activate one. Enlarge the window to see the inspector. Its histogram
-shows the distribution before windowing, with square-root-scaled bar heights
-so small peaks remain visible. The highlight shows the selected window.
-**Updating display** means the previous rendering is still visible.
+to activate one. In narrow windows, hover over a toolbar icon for its
+action and shortcut.
+
+The inspector opens automatically when there is room. Once you show or hide
+it yourself, Strata keeps that choice until you quit. In a short window,
+scroll inside the inspector or use `Page Up` and `Page Down` for image details.
+Pressing `Tab` or `Shift+Tab` into the inspector brings the controls back
+into view. The inspector and compact footer round width and level for display.
+Very large or small values use scientific notation.
+
+The histogram and grayscale ramp show the input range before windowing
+and inversion. The highlighted bars mark the selected window. Bar heights
+use a square-root scale so small peaks remain visible. **Updating display**
+means the previous rendering is still visible.
 
 ## Supported files
 

@@ -1,15 +1,18 @@
 use gpui::{
-    Context, Div, FontWeight, MenuItem, Role, SharedString, Stateful, Window, div, prelude::*, px,
-    rgb, svg, text,
+    AnimationExt, App, BoxShadow, Div, Entity, FontWeight, MenuItem, Role, SharedString,
+    SpringAnimation, SpringConfig, Stateful, Svg, Window, div, prelude::*, px, rgb, svg, text,
 };
 
-use super::ui::{ACCENT, BORDER, FG, MUTED, PANEL};
-use super::{Command, Viewer};
+use super::ui::{BORDER, FG, PANEL, STAGE, row};
+use super::{Command, Viewer, WindowStep};
 
-pub(super) const LOCK: &str = "M6 10V7a6 6 0 0 1 12 0v3 M4 10h16v11H4z M12 14v3";
+pub(super) const SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
 pub(super) const WARNING: &str = "M12 3 2 21h20L12 3z M12 9v5 M12 17v.2";
+const CLOSE: &str = "M6 6l12 12 M18 6 6 18";
+const PLUS: &str = "M5 12h14 M12 5v14";
+const MINUS: &str = "M5 12h14";
 
-pub(super) fn icon(path: &str, color: u32, side: f32) -> impl IntoElement {
+pub(super) fn icon(path: &str, color: u32, side: f32) -> Svg {
     let data = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"#
     );
@@ -33,59 +36,98 @@ impl Command {
         }
     }
 
-    fn shortcut(self, cx: &Context<Viewer>) -> Option<String> {
+    pub(super) fn shortcut(self, cx: &App) -> Option<String> {
         cx.key_bindings()
             .borrow()
             .bindings_for_action(&self)
             .next_back()
             .and_then(|binding| binding.keystrokes().first())
-            .map(|key| key.display(cx.platform_info().os).to_string())
+            .map(|key| {
+                if key.key() == "escape" {
+                    "Esc".to_owned()
+                } else {
+                    key.display(cx.platform_info().os).to_string()
+                }
+            })
     }
 
-    fn details(self) -> (&'static str, &'static str, &'static str) {
+    fn details(self) -> (&'static str, &'static str, Option<&'static str>) {
         use Command::*;
         match self {
             Open => (
                 "Open image",
                 "Open a local image",
-                "M3 19V5h7l2 3h9v3 M3 19l3-8h16l-3 8z",
+                Some("M3 19V6a1 1 0 0 1 1-1h6l2 3h7a1 1 0 0 1 1 1v2 M3 19l3-8h16l-3 8z"),
             ),
             Pattern => (
                 "Test pattern",
-                "Open a generated 12-bit image",
-                "M3 3h18v18H3z M9 3v18 M15 3v18 M3 9h18 M3 15h18",
+                "Try the viewer with a generated 12-bit image",
+                Some(
+                    "M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18 M12 3v18 M3 12h18 M5.6 5.6l12.8 12.8 M5.6 18.4 18.4 5.6",
+                ),
             ),
-            Clear => ("Close image", "Close image", "M6 6l12 12 M18 6 6 18"),
+            CloseImage => ("Close image", "Close image", Some(CLOSE)),
+            CancelOpen => ("Cancel", "Stop loading this image", Some(CLOSE)),
+            CloseShortcuts => ("Close shortcuts", "Return to the viewer", Some(CLOSE)),
             WindowLevel => (
                 "Window / level",
-                "Window / level",
-                "M3 7h5m4 0h9M3 17h9m4 0h5 M8 4h4v6H8z M12 14h4v6h-4z",
+                "Drag right to widen, up to raise the level",
+                Some(
+                    "M3 7h4m6 0h8M3 17h8m6 0h4 M7 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0 M11 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
+                ),
             ),
             Pan => (
                 "Pan",
-                "Pan",
-                "M12 2v20M2 12h20 M9 5l3-3 3 3 M9 19l3 3 3-3 M5 9l-3 3 3 3 M19 9l3 3-3 3",
+                "Drag to move the image",
+                Some(
+                    "M7 13V5a1.65 1.65 0 0 1 3.3 0v5-6.5a1.65 1.65 0 0 1 3.3 0V10 5a1.65 1.65 0 0 1 3.3 0v6-3.5a1.65 1.65 0 0 1 3.3 0V14a7.5 7.5 0 0 1-13.5 4.5l-4-5.8c-1.3-2 1.2-3.6 2.8-1.6L7 13Z",
+                ),
             ),
             Invert => (
                 "Invert",
                 "Invert grayscale",
-                "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18 M12 3v18 M15 4v16 M18 6v12",
+                Some(
+                    "M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18 M12 3v18 M14 4v16 M16 5v14 M18 6v12 M20 9v6",
+                ),
             ),
             Reset => (
                 "Reset",
-                "Reset view and grayscale",
-                "M4 11a8 8 0 1 1 2 7 M4 4v7h7",
+                "Reset view, grayscale and tool",
+                Some("M4 10a8 8 0 1 1 1 7 M4 4v6h6"),
             ),
             Fit => (
                 "Fit",
                 "Fit to window",
-                "M3 9V4h5 M16 4h5v5 M3 15v5h5 M16 20h5v-5 M8 9h8v6H8z",
+                Some("M3 10V5h5 M16 5h5v5 M3 14v5h5 M16 19h5v-5"),
             ),
-            Actual => ("100%", "One device pixel per column", ""),
-            ZoomIn => ("Zoom in", "Zoom in", "M4 12h16 M12 4v16"),
-            ZoomOut => ("Zoom out", "Zoom out", "M4 12h16"),
-            Original => ("Original", "Restore original window", ""),
-            FullRange => ("Full range", "Use the full intensity range", ""),
+            Actual => ("100%", "One device pixel per column", None),
+            ZoomIn => ("Zoom in", "Zoom in", Some(PLUS)),
+            ZoomOut => ("Zoom out", "Zoom out", Some(MINUS)),
+            Original => ("Original", "Restore the opening window and level", None),
+            FullRange => ("Full range", "Use the full intensity range", None),
+            Adjust(WindowStep::Narrow) => ("Decrease width", "Narrow the window", Some(MINUS)),
+            Adjust(WindowStep::Widen) => ("Increase width", "Widen the window", Some(PLUS)),
+            Adjust(WindowStep::Lower) => ("Decrease level", "Lower the level", Some(MINUS)),
+            Adjust(WindowStep::Raise) => ("Increase level", "Raise the level", Some(PLUS)),
+            Inspector => (
+                "Inspector",
+                "Show or hide the inspector",
+                Some(
+                    "M4.5 4h15A1.5 1.5 0 0 1 21 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5v-13A1.5 1.5 0 0 1 4.5 4Z M14.5 4v16",
+                ),
+            ),
+            Shortcuts => (
+                "Shortcuts",
+                SHORTCUTS_TITLE,
+                Some(
+                    "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2Z M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1 M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1 M8 15h8",
+                ),
+            ),
+            ReduceMotion => (
+                "Reduce motion",
+                "Toggle reduced motion for this session",
+                None,
+            ),
         }
     }
 }
@@ -112,127 +154,187 @@ pub(super) enum Style {
     Primary,
     Secondary,
     Tool,
-    Selected,
+    Mode(bool),
+    Toggle(bool),
+    Preset,
+    Step,
 }
 
-pub(super) fn button(
-    command: Command,
-    style: Style,
-    show_label: bool,
-    cx: &Context<Viewer>,
-) -> Stateful<Div> {
-    let (label, description, path) = command.details();
-    let shortcut = command.shortcut(cx);
-    let tip: SharedString = match &shortcut {
-        Some(key) => format!("{description}  ·  {key}").into(),
-        None => description.into(),
-    };
-    let (bg, fg, hover) = match style {
-        Style::Primary => (ACCENT, 0x0b2623, 0xb0f2dc),
-        Style::Secondary => (0x20262a, FG, 0x30393e),
-        Style::Tool => (PANEL, 0xc0cacd, 0x262f33),
-        Style::Selected => (0x1a3935, ACCENT, 0x234640),
-    };
-    let large = matches!(style, Style::Primary | Style::Secondary);
-    div()
-        .id(label)
-        .debug_selector(move || label.to_owned())
-        .role(Role::Button)
-        .aria_label(label)
-        .aria_description(tip.clone())
-        .when(
-            matches!(
-                command,
-                Command::WindowLevel | Command::Pan | Command::Invert
-            ),
-            |b| b.aria_toggled((style == Style::Selected).into()),
-        )
-        .tab_index(0)
-        .cursor_pointer()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(7.))
-        .h(px(if large { 38. } else { 32. }))
-        .px(px(if large {
-            14.
-        } else if show_label {
-            9.
-        } else {
-            7.
-        }))
-        .bg(rgb(bg))
-        .text_color(rgb(fg))
-        .text_size(px(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .rounded(px(7.))
-        .border_1()
-        .border_color(rgb(if style == Style::Secondary {
-            BORDER
-        } else {
-            bg
-        }))
-        .hover(move |b| b.bg(rgb(hover)).border_color(rgb(hover)))
-        .active(|b| b.opacity(0.75))
-        .focus_visible(|b| b.border_color(rgb(0xffffff)))
-        .when(!path.is_empty(), |b| b.child(icon(path, fg, 16.)))
-        .when(show_label || path.is_empty(), |b| b.child(text!(label)))
-        .when_some(
-            shortcut.filter(|_| style == Style::Primary),
-            |b, shortcut| {
-                b.child(
+impl Style {
+    pub const fn height(self) -> f32 {
+        match self {
+            Self::Primary | Self::Secondary => 42.,
+            Self::Step => 28.,
+            _ => 32.,
+        }
+    }
+}
+
+pub(super) struct Controls<'a> {
+    pub cx: &'a App,
+    pub window: &'a Window,
+    pub target: Option<&'a Entity<Viewer>>,
+    pub hovered: Option<Command>,
+}
+
+// A critically damped spring retargets on quick reversals and honors reduced motion.
+pub(super) fn transition(on: bool) -> SpringAnimation<bool> {
+    SpringAnimation::new(SpringConfig::new(1600., 80., 1.))
+        .to(on)
+        .with_epsilon(0.01)
+}
+
+impl Controls<'_> {
+    pub fn button(&self, command: Command, style: Style, show_label: bool) -> Stateful<Div> {
+        let (label, description, path) = command.details();
+        let (bg, fg) = match style {
+            Style::Primary | Style::Mode(true) => (Some(FG), STAGE),
+            Style::Toggle(true) => (Some(0x2a2a2a), FG),
+            Style::Secondary | Style::Preset => (Some(0x1c1c1c), FG),
+            _ => (None, 0xd0d0d0),
+        };
+        let large = matches!(style, Style::Primary | Style::Secondary);
+        let step = style == Style::Step;
+        let side = style.height();
+        let radius = match style {
+            Style::Primary | Style::Secondary => 9.,
+            Style::Preset => 7.,
+            _ => 6.,
+        };
+        let icon_only = !show_label && path.is_some();
+        let button = row()
+            .id(label)
+            .relative()
+            .flex_none()
+            .justify_center()
+            .gap(px(7.))
+            .h(px(side))
+            .when(icon_only, |b| b.w(px(side)))
+            .when(!icon_only, |b| b.px(px(if large { 16. } else { 9. })))
+            .when_some(bg, |b, color| b.bg(rgb(color)))
+            .text_color(rgb(fg))
+            .text_size(px(if large { 14. } else { 13. }))
+            .whitespace_nowrap()
+            .font_weight(FontWeight::MEDIUM)
+            .rounded(px(radius))
+            .when(matches!(style, Style::Secondary | Style::Preset), |b| {
+                b.border_1().border_color(rgb(0x393939))
+            })
+            .when_some(path, |b, path| {
+                b.child(icon(path, fg, if step { 14. } else { 17. }))
+            })
+            .when(!icon_only, |b| b.child(text!(label)));
+        // A sliding inspector still paints its contents, but clipped controls
+        // must not receive keyboard, pointer or accessibility actions.
+        let Some(target) = self.target else {
+            return button;
+        };
+        let shortcut = command.shortcut(self.cx);
+        let tip: SharedString = match &shortcut {
+            Some(key) => format!("{description}   {key}").into(),
+            None => description.into(),
+        };
+        let hover = self.hovered == Some(command);
+        let button = button
+            .debug_selector(move || label.to_owned())
+            .role(Role::Button)
+            .aria_label(label)
+            .when(description != label, |b| b.aria_description(description))
+            .when_some(shortcut.clone(), |b, key| b.aria_keyshortcuts(key))
+            .tab_index(0)
+            .cursor_pointer()
+            .active(|b| b.opacity(0.75))
+            .focus_visible(|b| {
+                b.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), rgb(0xffffff).into()).spread_radius(px(3.)),
+                    BoxShadow::new(px(0.), px(0.), rgb(0).into()).spread_radius(px(1.)),
+                ])
+            })
+            .on_hover(
+                self.window
+                    .listener_for(target, move |viewer, over: &bool, _, cx| {
+                        if *over || viewer.hovered == Some(command) {
+                            viewer.hovered = over.then_some(command);
+                            cx.notify();
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(radius))
+                    .bg(rgb(if bg == Some(FG) { 0 } else { 0xffffff }))
+                    .with_spring("hover", transition(hover), |el, t| el.opacity(t.0 * 0.1)),
+            );
+        let button = match style {
+            Style::Mode(on) => button.aria_toggled(on.into()),
+            Style::Toggle(on) => {
+                let button = if command == Command::Inspector {
+                    button.aria_expanded(on)
+                } else {
+                    button.aria_toggled(on.into())
+                };
+                button.child(
                     div()
-                        .ml_1()
-                        .text_color(rgb(0x356657))
-                        .text_size(px(12.))
-                        .child(text!(shortcut)),
+                        .absolute()
+                        .bottom(px(-5.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(rgb(FG))
+                        .with_spring("selected", transition(on), |el, t| {
+                            el.w(px(16. * t.0)).opacity(t.0)
+                        }),
                 )
-            },
-        )
-        .when(!large, |b| {
-            b.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
-        })
-        .on_click(cx.listener(move |viewer, _, window, cx| viewer.command(&command, window, cx)))
+            }
+            _ => button,
+        };
+        button
+            .when_some(shortcut.filter(|_| show_label), |b, key| {
+                match (style, command) {
+                    (Style::Primary, _) => b.child(
+                        keycap(key)
+                            .ml(px(4.))
+                            .text_color(rgb(0x505050))
+                            .border_color(rgb(0xc7c7c7)),
+                    ),
+                    (_, Command::Shortcuts | Command::ReduceMotion | Command::CancelOpen) => {
+                        b.child(keycap(key))
+                    }
+                    _ => b,
+                }
+            })
+            .when(style != Style::Primary, |b| {
+                b.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+            })
+            .on_click(
+                self.window
+                    .listener_for(target, move |viewer, _, window, cx| {
+                        viewer.command(&command, window, cx)
+                    }),
+            )
+    }
 }
 
-pub(super) fn brand() -> Div {
-    let mark = div().flex().flex_col().gap(px(3.)).children(
-        [(6., ACCENT), (3., 0x6db4a5), (0., 0x487e74)].map(|(offset, color)| {
-            div()
-                .ml(px(offset))
-                .w(px(20.))
-                .h(px(4.))
-                .rounded(px(1.5))
-                .bg(rgb(color))
-        }),
-    );
-    div()
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .text_size(px(19.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(mark)
-        .child(text!(crate::NAME))
+pub(super) fn keycap(key: impl Into<String>) -> Div {
+    row()
+        .h(px(21.))
+        .min_w(px(22.))
+        .justify_center()
+        .px(px(5.))
+        .border_1()
+        .rounded(px(4.))
+        .border_color(rgb(0x404040))
+        .text_color(rgb(0xd0d0d0))
+        .text_size(px(12.))
+        .child(text!(key.into()))
 }
 
 pub(super) fn separator() -> Div {
     div()
         .flex_none()
-        .mx(px(6.))
+        .mx(px(7.))
         .w(px(1.))
-        .h(px(20.))
+        .h(px(18.))
         .bg(rgb(BORDER))
-}
-
-pub(super) fn offline() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .text_size(px(12.))
-        .text_color(rgb(MUTED))
-        .child(icon(LOCK, MUTED, 13.))
-        .child(text!("Offline"))
 }

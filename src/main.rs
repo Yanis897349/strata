@@ -7,7 +7,6 @@ use gpui::{App, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size};
 
 const NAME: &str = "Strata";
 const DESCRIPTION: &str = "Chest X-ray viewer";
-const LIMITATION: &str = "Research only · No automated analysis";
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn main() {
@@ -112,7 +111,8 @@ mod tests {
             .update(|window, _| window.debug_a11y_tree_json())
             .expect("accessibility tree");
         assert!(tree.contains(DESCRIPTION));
-        assert!(tree.contains(LIMITATION));
+        assert!(tree.contains("Open image") && tree.contains("Test pattern"));
+        assert!(!tree.contains("Offline") && !tree.contains("Research only"));
 
         window.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-w"
