@@ -1,0 +1,21 @@
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+unused-ignored-advisory = "deny"
+# GPUI's font stack still uses ttf-parser. The Linux accessibility and
+# desktop portal dependencies still need the standalone zbus 5 crates.
+# Limit each exception to the existing parents so new callers fail review.
+ignore = [
+    { id = "RUSTSEC-2026-0192", allow = ["fontdb", "gpui", "gpui_renderer_wgpu"] },
+    { id = "RUSTSEC-2026-0370", allow = [
+        "accesskit_atspi_common", "atspi-common", "zbus", "zbus-lockstep",
+        "zbus-lockstep-macros", "zbus_macros", "zbus_names", "zbus_xml",
+    ] },
+    { id = "RUSTSEC-2026-0371", allow = ["atspi-common", "zbus", "zbus_macros", "zbus_xml"] },
+    { id = "RUSTSEC-2026-0372", allow = ["zvariant"] },
+]
+
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"
