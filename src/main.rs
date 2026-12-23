@@ -1,15 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use gpui::{
-    App, Context, FocusHandle, FontWeight, KeyBinding, Menu, MenuItem, QuitMode, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size, text,
-};
+mod imaging;
+mod viewer;
+
+use gpui::{App, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size};
 
 const NAME: &str = "Strata";
-const DESCRIPTION: &str = "Offline chest X-ray research";
-const LIMITATION: &str = "This build cannot open or analyze images.";
-
-actions!(strata, [CloseWindow, Quit]);
+const DESCRIPTION: &str = "Chest X-ray viewer";
+const LIMITATION: &str = "Research only · No automated analysis";
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn main() {
@@ -71,33 +69,16 @@ fn main() {
 
 fn launch(cx: &mut App) {
     cx.set_quit_mode(QuitMode::LastWindowClosed);
-    let (close, quit) = if cfg!(target_os = "macos") {
-        ("cmd-w", "cmd-q")
-    } else {
-        ("ctrl-w", "ctrl-q")
-    };
-    cx.bind_keys([
-        KeyBinding::new(close, CloseWindow, None),
-        KeyBinding::new(quit, Quit, None),
-    ]);
-    cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus([
-        Menu::new(NAME).items([MenuItem::action(format!("Quit {NAME}"), Quit)]),
-        Menu::new("File").items([MenuItem::action("Close Window", CloseWindow)]),
-    ]);
+    viewer::install(cx);
 
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(800.), px(520.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1100.), px(760.)), cx)),
         window_min_size: Some(size(px(400.), px(300.))),
         ..Default::default()
     };
     let window = cx.open_window(options, |window, cx| {
         window.set_window_title(NAME);
-        cx.new(|cx| {
-            let focus = cx.focus_handle();
-            focus.focus(window, cx);
-            Strata { focus }
-        })
+        cx.new(|cx| viewer::Viewer::new(window, cx))
     });
     cx.spawn(async move |cx| {
         if window.await.is_err() {
@@ -107,62 +88,6 @@ fn launch(cx: &mut App) {
         cx.update(|cx| cx.activate(true));
     })
     .detach();
-}
-
-struct Strata {
-    focus: FocusHandle,
-}
-
-impl Render for Strata {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let mark = div().flex().flex_col().gap(px(4.)).children(
-            [(8., 0xa4e5d6), (4., 0x68b2a5), (0., 0x407670)].map(|(offset, color)| {
-                div()
-                    .ml(px(offset))
-                    .w(px(27.))
-                    .h(px(6.))
-                    .rounded(px(2.))
-                    .bg(rgb(color))
-            }),
-        );
-
-        div()
-            .track_focus(&self.focus)
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x101417))
-            .text_color(rgb(0xf1f5f5))
-            .text_center()
-            .px_6()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .text_size(px(36.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(mark)
-                    .child(text!(NAME)),
-            )
-            .child(
-                div()
-                    .mt_3()
-                    .text_size(px(16.))
-                    .text_color(rgb(0xc3cdcf))
-                    .child(text!(DESCRIPTION)),
-            )
-            .child(
-                div()
-                    .mt_6()
-                    .text_size(px(14.))
-                    .text_color(rgb(0x9ca9ae))
-                    .child(text!(LIMITATION)),
-            )
-    }
 }
 
 #[cfg(test)]

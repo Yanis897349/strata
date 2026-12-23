@@ -5043,6 +5043,11 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "image",
+ "png",
+ "tempfile",
+ "vyna-dcm-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5686,6 +5691,16 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "vyna-dcm-core"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4fa40fff798a80bac5a60b0e45ab7182425fca422a3303d77cf8588a6a1c5f1"
+dependencies = [
+ "thiserror 2.0.23",
+ "uuid",
 ]
 
 [[package]]

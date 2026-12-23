@@ -31,9 +31,15 @@ workspace = true
 gpui.workspace = true
 # Compile Metal shaders at startup so development doesn't require Xcode's Metal tools.
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+png = "0.18.1"
+vyna-dcm-core = "0.6.1"
+# Use the same decoder as image, with strict scan validation enabled.
+zune-jpeg = "0.5.17"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
 
 [profile.dev]
 debug = "line-tables-only"

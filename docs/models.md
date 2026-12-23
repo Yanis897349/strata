@@ -2,6 +2,8 @@
 
 Strata has no dataset, trained weights or inference runtime yet. These are the
 requirements for evaluating future quality and abnormality models.
+See [Choosing chest X-ray data](datasets.md) for candidate collections,
+access requirements, label provenance and known cohort overlap.
 
 ## Data handling
 
