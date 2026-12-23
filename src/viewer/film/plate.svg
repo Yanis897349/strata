@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 178" fill="none" stroke="white">
+  <defs>
+    <g id="side">
+      <path d="M76 17h-6q-6 0-6 6v6m0 120v6q0 6 6 6h6" stroke-width="1.6"/>
+      <path d="M11 89h9m-4.5-4.5v9M43 21h5m-2.5-2.5v5M43 157h5m-2.5-2.5v5" opacity=".4"/>
+    </g>
+  </defs>
+  <path d="M130 28v116" opacity=".24" stroke-width="7" stroke-dasharray="3 1.5"/>
+  <use href="#side"/>
+  <use href="#side" transform="translate(260 0) scale(-1 1)"/>
+  <path d="M130 2v7m0 160v7M72 89h4m108 0h4" opacity=".5"/>
+</svg>

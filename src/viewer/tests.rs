@@ -53,6 +53,35 @@ fn png() -> tempfile::NamedTempFile {
     file
 }
 
+// Hold a generated result just before the worker's UI callback.
+fn pending_open(viewer: &Entity<Viewer>, cx: &mut TestAppContext) -> Frame {
+    let file = png();
+    let token = Arc::new(AtomicBool::new(false));
+    let frame = Job::Open(Input::File(file.path().into()))
+        .run(&token)
+        .expect("generated frame");
+    viewer.update(cx, |v, cx| {
+        assert!(v.active.is_none());
+        v.select(Screen::Opening(None), cx);
+        v.active = Some(token);
+    });
+    frame
+}
+
+fn advance_frame(window: &mut VisualTestContext, cx: &TestAppContext, millis: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(millis));
+    window.update(|win, cx| win.simulate_next_frame(cx));
+    window.run_until_parked();
+}
+
+fn press_enter(window: &mut VisualTestContext) {
+    window.simulate_keystrokes("enter");
+    window.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+    });
+}
+
 #[gpui::test]
 fn picking_cancelling_and_replacing_a_file_does_not_disclose_its_path(cx: &mut TestAppContext) {
     let (mut window, viewer) = launch(cx);
@@ -79,6 +108,21 @@ fn picking_cancelling_and_replacing_a_file_does_not_disclose_its_path(cx: &mut T
     window.simulate_keystrokes(open_key);
     cx.simulate_path_prompt_response(|_| None);
     assert!(tree(&mut window).contains("Open cancelled"));
+    assert_eq!(viewer.read_with(cx, |v, _| ready(v).frame.texture.id), id);
+
+    let bounds = viewer.read_with(cx, |v, _| ready(v).viewport.get().bounds);
+    window.simulate_event(FileDropEvent::Entered {
+        position: bounds.center(),
+        paths: ExternalPaths(vec![file.path().into()].into()),
+    });
+    let dragging = tree(&mut window);
+    assert!(dragging.contains("Drop to replace image") && !dragging.contains("private-marker"));
+    assert_eq!(
+        viewer.read_with(cx, |v, _| ready(v).viewport.get().bounds),
+        bounds
+    );
+    window.simulate_event(FileDropEvent::Exited);
+    assert!(!tree(&mut window).contains("Drop to replace image"));
     assert_eq!(viewer.read_with(cx, |v, _| ready(v).frame.texture.id), id);
 
     drop_files(&mut window, vec![file.path().into(), file.path().into()]);
@@ -166,7 +210,7 @@ fn gestures_and_keys_change_only_the_intended_display_state(cx: &mut TestAppCont
         assert!(s.tool == Tool::WindowLevel);
     });
     window.simulate_keystrokes("escape");
-    assert!(tree(&mut window).contains("Open a radiograph"));
+    assert!(tree(&mut window).contains(crate::DESCRIPTION));
 }
 
 #[gpui::test]
@@ -175,27 +219,26 @@ fn a_stale_completion_cannot_replace_a_new_selection_or_reopen_a_cancelled_image
 ) {
     let (mut window, viewer) = launch(cx);
     let file = png();
-    // Hold a completed result just before its UI callback. No timing assumptions.
-    let token = Arc::new(AtomicBool::new(false));
-    let old = Job::Open(Input::File(file.path().into())).run(&token);
-    assert!(old.is_ok());
+    let old = pending_open(&viewer, cx);
     viewer.update(cx, |v, cx| {
-        v.screen = Screen::Opening(None);
-        v.active = Some(token.clone());
         v.begin(Input::Pattern, cx);
         v.begin(Input::File(file.path().into()), cx);
-        assert!(token.load(Ordering::Relaxed));
         assert!(matches!(v.screen, Screen::Opening(Some(Input::File(_)))));
-        v.finish(old, cx);
+        v.finish(Ok(old), cx);
         assert!(matches!(v.screen, Screen::Opening(None)));
     });
     assert!(tree(&mut window).contains("PNG"));
+    let previous = viewer.read_with(cx, |v, _| ready(v).frame.texture.id);
     viewer.update(cx, |v, cx| {
         v.active = Some(Arc::new(AtomicBool::new(false)));
         v.begin(Input::Pattern, cx);
     });
     let pending = tree(&mut window);
+    assert!(pending.contains("Opening image…"));
     assert!(pending.contains("Cancel opening") && pending.contains("Stop loading this image"));
+    assert!(!pending.contains("Grayscale image") && !pending.contains("PNG"));
+    assert!(!pending.contains("Increase width") && !pending.contains("Window / level"));
+    assert!(!window.update(|win, _| win.has_image_frame_atlas_entry(previous, 0)));
     window.simulate_keystrokes("escape");
     viewer.update(cx, |v, cx| {
         v.finish(Err(imaging::Error::Read), cx);
@@ -205,17 +248,82 @@ fn a_stale_completion_cannot_replace_a_new_selection_or_reopen_a_cancelled_image
     assert!(tree(&mut window).contains("Open cancelled"));
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn skeleton_reserves_the_viewport_and_inspector_until_the_first_frame(cx: &mut TestAppContext) {
+    let (mut window, viewer) = launch(cx);
+    for (width, height, preference, visible) in [
+        (1100., 760., None, true),
+        (400., 300., None, false),
+        (400., 300., Some(true), true),
+        (1100., 760., Some(false), false),
+    ] {
+        viewer.update(cx, |v, _| v.inspector.visible = preference);
+        let frame = pending_open(&viewer, cx);
+        window.simulate_resize(size(px(width), px(height)));
+        window.run_until_parked();
+        let viewport = window.debug_bounds("loading-viewport").expect("skeleton");
+        let panel = window.debug_bounds("loading-inspector");
+        let fields = [
+            "Width",
+            "Level",
+            "Curve",
+            "Source",
+            "Dimensions",
+            "Bit depth",
+            "Zoom",
+        ];
+        let rows = fields.map(|field| window.debug_bounds(field));
+        assert_eq!(panel.is_some(), visible);
+        assert!(rows.iter().all(|bounds| bounds.is_some() == visible));
+        assert!(window.debug_bounds("viewport").is_none());
+        assert!(window.debug_bounds("film").is_none());
+        window.simulate_keystrokes("tab");
+        viewer.update(cx, |v, cx| v.finish(Ok(frame), cx));
+        window.run_until_parked();
+        assert_eq!(window.debug_bounds("viewport"), Some(viewport));
+        assert_eq!(window.debug_bounds("inspector"), panel);
+        assert_eq!(fields.map(|field| window.debug_bounds(field)), rows);
+        assert!(window.debug_bounds("loading-viewport").is_none());
+        assert!(window.debug_bounds("Cancel").is_none());
+        // A late activation from the removed skeleton cannot close the image.
+        window.dispatch_action(Command::CancelOpen);
+        window.simulate_keystrokes("p");
+        viewer.read_with(cx, |v, _| assert!(ready(v).tool == Tool::Pan));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn cancel_on_the_compact_skeleton_ignores_a_late_success(cx: &mut TestAppContext) {
+    let (mut window, viewer) = launch(cx);
+    window.simulate_resize(size(px(400.), px(300.)));
+    let frame = pending_open(&viewer, cx);
+    window.run_until_parked();
+    let cancel = window
+        .debug_bounds("Cancel")
+        .expect("visible cancel action");
+    window.simulate_keystrokes("m");
+    assert!(cx.read(App::reduce_motion));
+    assert_eq!(window.debug_bounds("Cancel"), Some(cancel));
+    window.simulate_click(cancel.center(), Modifiers::default());
+    viewer.update(cx, |v, cx| {
+        assert!(v.active.as_ref().expect("worker").load(Ordering::Relaxed));
+        v.finish(Ok(frame), cx);
+    });
+    let after = tree(&mut window);
+    assert!(after.contains("Open cancelled") && !after.contains("Grayscale image"));
+    assert!(window.debug_bounds("loading-viewport").is_none());
+}
+
 #[gpui::test]
 fn shortcuts_survive_resizing_away_the_focused_inspector(cx: &mut TestAppContext) {
     let (mut window, viewer) = launch(cx);
     let file = png();
     drop_files(&mut window, vec![file.path().into()]);
-    // The last tab stop is the full-range button in the inspector.
-    window.simulate_keystrokes("shift-tab");
-    window.simulate_keystrokes("enter");
-    window.simulate_event(gpui::KeyUpEvent {
-        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
-    });
+    // Step back past Shortcuts to Full range in the inspector.
+    window.simulate_keystrokes("shift-tab shift-tab");
+    press_enter(&mut window);
     viewer.read_with(cx, |v, _| {
         let frame = &ready(v).frame;
         assert_eq!(frame.display.window, frame.source.full_range);
@@ -228,21 +336,18 @@ fn shortcuts_survive_resizing_away_the_focused_inspector(cx: &mut TestAppContext
         assert_eq!(frame.display, frame.source.original);
     });
     window.simulate_keystrokes("escape");
-    assert!(tree(&mut window).contains("Open a radiograph"));
+    assert!(tree(&mut window).contains(crate::DESCRIPTION));
 }
 
 #[gpui::test]
 fn test_pattern_is_available_by_keyboard_without_files(cx: &mut TestAppContext) {
     let (mut window, _) = launch(cx);
     window.simulate_keystrokes("tab tab");
-    window.simulate_keystrokes("enter");
-    window.simulate_event(gpui::KeyUpEvent {
-        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
-    });
+    press_enter(&mut window);
     let contents = tree(&mut window);
     assert!(contents.contains("1024 × 1024"));
     assert!(contents.contains("12-bit"));
-    assert!(contents.contains(crate::LIMITATION));
+    assert!(!contents.contains("Research only") && !contents.contains("No automated analysis"));
     assert!(!cx.did_prompt_for_paths());
 }
 
@@ -285,13 +390,38 @@ fn an_empty_picker_result_preserves_the_current_image(cx: &mut TestAppContext) {
     let file = png();
     drop_files(&mut window, vec![file.path().into()]);
     let before = viewer.read_with(cx, |v, _| ready(v).frame.texture.id);
+    let center = viewer.read_with(cx, |v, _| ready(v).viewport.get().bounds.center());
+    window.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+    assert!(viewer.read_with(cx, |v, _| ready(v).drag.is_some()));
     window.dispatch_action(Command::Open);
     cx.simulate_path_prompt_response(|_| Some(vec![]));
     window.run_until_parked();
+    assert!(viewer.read_with(cx, |v, _| ready(v).drag.is_none()));
     assert_eq!(
         viewer.read_with(cx, |v, _| ready(v).frame.texture.id),
         before
     );
+}
+
+#[gpui::test]
+fn dismissing_a_second_picker_does_not_report_the_first_load_as_cancelled(cx: &mut TestAppContext) {
+    let (mut window, viewer) = launch(cx);
+    for finish_first in [false, true] {
+        let frame = pending_open(&viewer, cx);
+        window.dispatch_action(Command::Open);
+        assert!(cx.did_prompt_for_paths());
+        if finish_first {
+            viewer.update(cx, |v, cx| v.finish(Ok(frame), cx));
+            cx.simulate_path_prompt_response(|_| None);
+        } else {
+            cx.simulate_path_prompt_response(|_| None);
+            let loading = tree(&mut window);
+            assert!(loading.contains("Opening image…") && !loading.contains("Open cancelled"));
+            viewer.update(cx, |v, cx| v.finish(Ok(frame), cx));
+        }
+        let image = tree(&mut window);
+        assert!(image.contains("Grayscale image") && !image.contains("Open cancelled"));
+    }
 }
 
 #[gpui::test]
@@ -319,14 +449,25 @@ fn arrow_keys_move_the_active_tool_and_preserve_the_other_tool(cx: &mut TestAppC
     let file = png();
     drop_files(&mut window, vec![file.path().into()]);
     window.simulate_keystrokes("right up");
-    let (contrast, center) = viewer.read_with(cx, |v, _| {
+    let (adjusted, center) = viewer.read_with(cx, |v, _| {
         let s = ready(v);
-        assert!(s.frame.display.window.width() > s.frame.source.original.window.width());
-        assert!(s.frame.display.window.center() > s.frame.source.original.window.center());
+        let source = &s.frame.source;
+        let wider = source.adjust_window(source.original.window, 0.01, 0.);
+        assert_eq!(
+            s.frame.display.window,
+            source.adjust_window(wider, 0., 0.01)
+        );
         assert_eq!(s.camera, Camera::default());
-        (s.frame.texture.id, s.viewport.get().bounds.center())
+        (s.frame.display, s.viewport.get().bounds.center())
     });
-    window.simulate_keystrokes("p left down");
+    window.simulate_keystrokes("p 0");
+    window.dispatch_action(Command::Adjust(WindowStep::Widen));
+    window.dispatch_action(Command::Adjust(WindowStep::Raise));
+    let contrast = viewer.read_with(cx, |v, _| {
+        assert_eq!(ready(v).frame.display, adjusted);
+        ready(v).frame.texture.id
+    });
+    window.simulate_keystrokes("left down");
     viewer.read_with(cx, |v, _| {
         let s = ready(v);
         assert_eq!(s.frame.texture.id, contrast);
@@ -342,12 +483,31 @@ fn fractional_zoom_is_distinguishable_from_zero_and_actual_size(cx: &mut TestApp
     let (mut window, viewer) = launch(cx);
     let file = png();
     drop_files(&mut window, vec![file.path().into()]);
-    for (zoom, label) in [(0.0025, "0.25%"), (0.998, "99.8%")] {
+    for (zoom, label) in [
+        (0.0025, "0.25%"),
+        (0.998, "99.8%"),
+        (0.99999, "99.999%"),
+        (1.00001, "100.001%"),
+    ] {
         viewer.update(cx, |viewer, cx| {
             viewer.update_study(cx, |s| s.camera.zoom = Some(zoom));
         });
         assert!(tree(&mut window).contains(label));
     }
+}
+
+#[test]
+fn narrow_fractional_windows_show_one_percent_steps() {
+    for (width, wider, higher) in [
+        (0.1, "0.101", "127.001"),
+        (0.01, "0.0101", "127.0001"),
+        (0.001, "1.01e-3", "127.00001"),
+    ] {
+        let step = width * WINDOW_STEP;
+        assert_eq!(ui::number(width + step, step), wider);
+        assert_eq!(ui::number(127. + step, step), higher);
+    }
+    assert_eq!(ui::number(-999999.12345, 0.00001), "-999999.12345");
 }
 
 #[gpui::test]
@@ -367,4 +527,215 @@ fn window_controls_are_available_when_the_desktop_does_not_supply_them(cx: &mut 
     window.simulate_click(point(px(382.), px(16.)), Modifiers::default());
     window.run_until_parked();
     assert!(cx.read(App::windows).is_empty());
+}
+
+#[gpui::test]
+fn shortcuts_and_reduced_motion_leave_the_study_untouched(cx: &mut TestAppContext) {
+    let (mut window, viewer) = launch(cx);
+    let file = png();
+    drop_files(&mut window, vec![file.path().into()]);
+    window.simulate_keystrokes("p 1 i");
+    let before = viewer.read_with(cx, |v, _| {
+        let s = ready(v);
+        (s.frame.texture.id, s.camera)
+    });
+
+    window.simulate_keystrokes("?");
+    let guide = tree(&mut window);
+    assert!(guide.contains("Close shortcuts") && guide.contains("Reduce motion"));
+    assert!(!guide.contains("Grayscale image"));
+    window.simulate_keystrokes("m right r i escape");
+    assert!(cx.read(App::reduce_motion));
+    let restored = tree(&mut window);
+    assert!(restored.contains("Grayscale image") && restored.contains("Reduced motion on"));
+    viewer.read_with(cx, |v, _| {
+        let s = ready(v);
+        assert_eq!((s.frame.texture.id, s.camera), before);
+        assert!(s.tool == Tool::Pan);
+    });
+    window.simulate_keystrokes("m");
+    assert!(!cx.read(App::reduce_motion));
+    assert!(tree(&mut window).contains("Reduced motion off"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn film_sweep_replays_on_hover_without_moving_the_actions(cx: &mut TestAppContext) {
+    let (mut window, _) = launch(cx);
+    let film = window.debug_bounds("film").expect("opening illustration");
+    let open = window.debug_bounds("Open image").expect("primary action");
+    // Window setup can be slow. No part of the sweep should precede the first frame.
+    advance_frame(&mut window, cx, 500);
+    assert!(window.debug_bounds("film-light").is_none());
+    advance_frame(&mut window, cx, 800);
+    assert!(window.debug_bounds("film-light").is_some());
+    assert_eq!(window.debug_bounds("Open image"), Some(open));
+    advance_frame(&mut window, cx, 1000);
+    assert!(window.debug_bounds("film-light").is_none());
+    window.simulate_mouse_move(film.center(), None, Modifiers::default());
+    advance_frame(&mut window, cx, 800);
+    assert!(window.debug_bounds("film-light").is_some());
+    window.simulate_keystrokes("m");
+    assert!(window.debug_bounds("film-light").is_none());
+    assert_eq!(window.debug_bounds("Open image"), Some(open));
+    window.simulate_mouse_move(open.center(), None, Modifiers::default());
+    window.simulate_mouse_move(film.center(), None, Modifiers::default());
+    advance_frame(&mut window, cx, 800);
+    assert!(window.debug_bounds("film-light").is_none());
+    assert!(!cx.did_prompt_for_paths());
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn compact_controls_fit_and_adjust_each_axis_without_switching_tools(cx: &mut TestAppContext) {
+    let (mut window, viewer) = launch(cx);
+    let handle = window.update(|window, _| window.window_handle());
+    window.simulate_resize(size(px(400.), px(300.)));
+    cx.simulate_window_decorations_change(
+        handle,
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        },
+    );
+    window.run_until_parked();
+    let film = window.debug_bounds("film").expect("compact illustration");
+    assert!(film.top() >= decorations::HEIGHT);
+    assert!(film.bottom() <= window.debug_bounds("hint").expect("file hint").top());
+    viewer.update(cx, |v, cx| {
+        v.select(Screen::Failed(Problem::Image(imaging::Error::TooLarge)), cx)
+    });
+    window.run_until_parked();
+    let hint = window.debug_bounds("hint").expect("recovery hint");
+    assert!(
+        hint.left() >= px(0.) && hint.right() <= px(400.),
+        "{hint:?}"
+    );
+
+    let file = png();
+    drop_files(&mut window, vec![file.path().into()]);
+    window.simulate_keystrokes("p m");
+    let mut right = px(0.);
+    for cmd in [
+        Command::Open,
+        Command::WindowLevel,
+        Command::Pan,
+        Command::ZoomOut,
+        Command::Fit,
+        Command::ZoomIn,
+        Command::Actual,
+        Command::Invert,
+        Command::Reset,
+        Command::Inspector,
+        Command::CloseImage,
+    ] {
+        let bounds = window
+            .debug_bounds(cmd.label())
+            .unwrap_or_else(|| panic!("missing {}", cmd.label()));
+        assert!(
+            bounds.left() >= right && bounds.right() <= px(400.),
+            "{} {bounds:?}",
+            cmd.label()
+        );
+        right = bounds.right();
+    }
+    let mut click = |command: Command| {
+        let bounds = window
+            .debug_bounds(command.label())
+            .unwrap_or_else(|| panic!("missing {}", command.label()));
+        assert!(
+            bounds.top() >= decorations::HEIGHT
+                && bounds.left() >= px(0.)
+                && bounds.bottom() <= px(300.)
+                && bounds.right() <= px(400.),
+            "{} {bounds:?}",
+            command.label()
+        );
+        window.simulate_click(bounds.center(), Modifiers::default());
+    };
+    click(Command::Actual);
+    click(Command::Inspector);
+    click(Command::Adjust(WindowStep::Widen));
+    click(Command::Adjust(WindowStep::Lower));
+    viewer.read_with(cx, |v, _| {
+        let study = ready(v);
+        let original = study.frame.source.original.window;
+        let adjusted = study.frame.display.window;
+        assert!(study.tool == Tool::Pan);
+        assert_eq!(study.camera.zoom, Some(1.));
+        assert!(adjusted.width() > original.width());
+        assert!(adjusted.center() < original.center());
+    });
+    click(Command::Original);
+    viewer.read_with(cx, |v, _| {
+        let frame = &ready(v).frame;
+        assert_eq!(frame.display, frame.source.original);
+    });
+    click(Command::Shortcuts);
+    click(Command::ReduceMotion);
+    assert!(!cx.read(App::reduce_motion));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn keyboard_navigation_can_scroll_details_and_reveal_the_focused_button(cx: &mut TestAppContext) {
+    let (mut window, viewer) = launch(cx);
+    window.simulate_resize(size(px(400.), px(300.)));
+    let file = png();
+    drop_files(&mut window, vec![file.path().into()]);
+    window.simulate_keystrokes("m d shift-tab shift-tab");
+    let panel = window.debug_bounds("inspector").expect("inspector");
+    let preset = Command::FullRange.label();
+    window.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-450.))),
+        ..Default::default()
+    });
+    window.run_until_parked();
+    let visible = |window: &mut VisualTestContext| {
+        let bounds = window.debug_bounds(preset).expect("Full range");
+        bounds.top() >= panel.top() && bounds.bottom() <= panel.bottom()
+    };
+    assert!(!visible(&mut window));
+    press_enter(&mut window);
+    viewer.read_with(cx, |v, _| {
+        let frame = &ready(v).frame;
+        assert_eq!(frame.display, frame.source.original);
+    });
+    window.simulate_keystrokes("pageup pageup");
+    assert!(visible(&mut window));
+    window.simulate_keystrokes("pagedown pagedown");
+    assert!(!visible(&mut window));
+    window.simulate_keystrokes("shift-tab shift-tab");
+    assert!(visible(&mut window));
+}
+
+#[gpui::test]
+fn inspector_motion_can_be_interrupted_without_remapping_pixels(cx: &mut TestAppContext) {
+    let (mut window, viewer) = launch(cx);
+    let file = png();
+    drop_files(&mut window, vec![file.path().into()]);
+    let width = || viewer.read_with(cx, |v, _| ready(v).viewport.get().bounds.size.width);
+    let initial = width();
+    let texture = viewer.read_with(cx, |v, _| ready(v).frame.texture.id);
+    window.simulate_keystrokes("shift-tab shift-tab d");
+    advance_frame(&mut window, cx, 50);
+    let intermediate = width();
+    assert!(!tree(&mut window).contains("Increase width"));
+    press_enter(&mut window);
+    window.simulate_keystrokes("d");
+    advance_frame(&mut window, cx, 50);
+    assert!(!tree(&mut window).contains("Increase width"));
+    window.simulate_keystrokes("m");
+    assert!(tree(&mut window).contains("Increase width"));
+    assert_eq!(width(), initial);
+    window.simulate_keystrokes("d");
+    assert!(
+        initial < intermediate && intermediate < width(),
+        "{initial:?} {intermediate:?} {:?}",
+        width()
+    );
+    assert_eq!(
+        viewer.read_with(cx, |v, _| ready(v).frame.texture.id),
+        texture
+    );
 }

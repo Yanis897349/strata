@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 178" fill="none" stroke="white">
+  <defs>
+    <linearGradient id="glass" x2="0.34" y2="1">
+      <stop stop-color="white" stop-opacity=".1"/>
+      <stop offset=".55" stop-color="white" stop-opacity=".025"/>
+      <stop offset="1" stop-color="white" stop-opacity=".07"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="17" width="132" height="144" rx="6" stroke-opacity=".56" fill="url(#glass)"/>
+</svg>

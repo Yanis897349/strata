@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 56" fill="white">
+  <defs>
+    <linearGradient id="trail" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".6" stop-color="white" stop-opacity=".04"/>
+      <stop offset="1" stop-color="white" stop-opacity=".23"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="white" stop-opacity=".56"/>
+      <stop offset=".5" stop-color="white" stop-opacity=".13"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path d="M14 0h132v40H14z" fill="url(#trail)"/>
+  <ellipse cx="80" cy="40" rx="72" ry="10" fill="url(#glow)"/>
+  <path d="M14 39.5h132v1H14z" opacity=".88"/>
+  <path d="M4 39h6v2H4zM150 39h6v2h-6z"/>
+</svg>

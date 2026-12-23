@@ -123,8 +123,10 @@ and displayed settings. The foreground owns the screen and last completed
 frame. A drag can show intermediate frames. A discrete change such as reset
 or inversion invalidates superseded work. A new selection or cancellation
 also releases the prior image. Late results, including errors, cannot
-change their replacement or dismiss a newer picker. Block checks permit
-cooperative cancellation. A blocking read or codec call can finish later.
+change their replacement or dismiss a newer picker. Opening a picker ends
+the current drag. Dismissing it leaves an existing load alone, whichever
+finishes first. Block checks permit cooperative cancellation. A blocking
+read or codec call can finish later.
 
 [The viewport](../src/viewer/ui.rs) paints an opaque BGRA8
 [RenderImage](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/assets.rs#L42-L80)
@@ -154,6 +156,37 @@ representative generated sizes.
 
 ## Interaction choices
 
+- The opening screen has one primary action and one hint covering file types
+  and drag and drop. Add supporting text when it changes what someone can do
+  next, such as explaining a gesture or how to recover from an error. This
+  follows the guidance on [empty states](https://www.carbondesignsystem.com/building-blocks/core/patterns/empty-states)
+  and [hint text](https://design-system.service.gov.uk/patterns/question-pages/#hint-text).
+- The [film illustration](../src/viewer/film.rs) appears only on the empty
+  screen. The initial light sweep reveals bundled vector artwork. GPUI then
+  moves the cached layers together without running layout on every breath.
+  Opening an image removes the illustration and its animations.
+- The [loading skeleton](../src/viewer/skeleton.rs) reserves the viewer's
+  layout while a selection is queued or decoding. It shares the viewport
+  and [inspector](../src/viewer/inspector.rs) layout with the loaded image.
+  Placeholders use no image data and expose no actions. The opening status
+  and Cancel button remain accessible.
+  The [synchronized shimmer](https://fluent2.microsoft.design/components/web/react/core/skeleton/usage)
+  ends as soon as a frame, failure or cancellation arrives. Grayscale
+  adjustments keep the last completed image visible.
+- In [Wiedenbeck’s study](https://doi.org/10.1080/014492999119129), novices
+  completed tasks faster on first use when buttons had text labels. As space
+  shrinks, the toolbar prioritizes labels for window/level and pan. Compact
+  controls keep accessible names, tooltips and a [shortcut guide](viewer.md#controls).
+- Keep [keyboard focus visible](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html).
+  The inspector accepts input only when fully open. Scrolling its controls
+  away releases their focus. Tabbing back reveals them. Escape bindings
+  distinguish closing the guide, cancelling a load and closing an image.
+- [Short transitions](https://learn.microsoft.com/en-us/windows/apps/design/motion/timing-and-easing)
+  give feedback on controls. The inspector can reverse direction mid-slide.
+  Its width changes the viewport without blending image frames or queuing
+  new grayscale work. [Reduced motion](https://www.w3.org/WAI/WCAG22/Understanding/animation-from-interactions.html)
+  skips the transitions and keeps the loading placeholders still. This setting
+  lasts for the current session.
 - [OHIF](https://docs.ohif.org/user-guide/viewer/toolbar/) separates active
   tools and provides a full reset. Strata exposes window/level and pan,
   keeps scroll zoom available in either mode and follows

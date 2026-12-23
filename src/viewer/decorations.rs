@@ -40,7 +40,7 @@ pub(super) fn titlebar(window: &Window, cx: &App) -> Div {
                 .justify_center()
                 .w(px(36.))
                 .h_full()
-                .hover(move |el| el.bg(rgb(if kind == Close { 0xb14343 } else { BORDER })))
+                .hover(move |el| el.bg(rgb(if kind == Close { 0x424242 } else { BORDER })))
                 .child(icon(path, FG, 16.))
                 .on_click(move |_, window, cx| match kind {
                     Minimize => window.minimize_window(),

@@ -1,17 +1,20 @@
+use std::time::Duration;
+
 use gpui::{
-    Bounds, CursorStyle, Div, ExternalPaths, FontWeight, Role, ScrollDelta, SharedString, canvas,
-    div, fill, rgb, size, svg, text,
+    Animation, AnimationExt, CursorStyle, Div, ExternalPaths, FontWeight, Role, ScrollDelta,
+    SharedString, canvas, div, ease_out_quint, rgb, rgba, size, text,
 };
 
 use super::{controls::*, *};
-use crate::imaging::{BINS, Curve, Error, MAX_FILE, MAX_PIXELS, MAX_SIDE, Source};
+use crate::imaging::{Error, MAX_FILE, MAX_PIXELS, MAX_SIDE, Source};
 
-pub(super) const PANEL: u32 = 0x14191d;
-pub(super) const FG: u32 = 0xe9eff0;
-pub(super) const ACCENT: u32 = 0x92e1c9;
-pub(super) const MUTED: u32 = 0xa2afb5;
-pub(super) const BORDER: u32 = 0x30393e;
-const STAGE: u32 = 0x0c1013;
+pub(super) const STAGE: u32 = 0x090909;
+pub(super) const PANEL: u32 = 0x121212;
+pub(super) const FG: u32 = 0xf5f5f5;
+pub(super) const MUTED: u32 = 0xa3a3a3;
+pub(super) const BORDER: u32 = 0x2b2b2b;
+const FOOTER_HEIGHT: f32 = 38.;
+const OPEN_CANCELLED: &str = "Open cancelled";
 
 impl Problem {
     fn message(self) -> (&'static str, SharedString) {
@@ -31,9 +34,11 @@ impl Problem {
                 ),
                 Error::TooLarge => {
                     let mib = MAX_FILE / (1024 * 1024);
+                    let side = count(MAX_SIDE);
+                    let total = count(MAX_PIXELS);
                     return (
                         "Image exceeds viewer limits",
-                        format!("Choose a simpler file up to {mib} MiB, {MAX_SIDE} pixels per side and {MAX_PIXELS} pixels total.").into(),
+                        format!("Try a smaller or simpler export. Limits are {mib} MiB, {side} px per side and {total} pixels total.").into(),
                     );
                 }
                 Error::Format => (
@@ -68,203 +73,147 @@ impl Problem {
                     "No displayable pixels",
                     "The image contains only padding. Check the source or export.",
                 ),
-                Error::Cancelled => ("Open cancelled", "Select an image to try again."),
+                Error::Cancelled => (OPEN_CANCELLED, "Select an image to try again."),
             },
         };
         (title, hint.into())
     }
 }
 
-fn row() -> Div {
+fn count(limit: u32) -> String {
+    let mut digits = limit.to_string();
+    let mut end = digits.len();
+    while end > 3 {
+        end -= 3;
+        digits.insert(end, ',');
+    }
+    digits
+}
+
+pub(super) fn row() -> Div {
     div().flex().items_center()
 }
 
-fn header() -> Div {
-    row()
-        .w_full()
-        .h(px(56.))
-        .px(px(18.))
-        .flex_none()
-        .bg(rgb(PANEL))
-        .border_b_1()
-        .border_color(rgb(BORDER))
-}
-
-fn number(value: f64) -> String {
-    if value.abs() >= 1e6 || (value != 0. && value.abs() < 0.01) {
-        format!("{value:.2e}")
+pub(super) fn number(value: f64, step: f64) -> String {
+    if value == 0. {
+        return "0".into();
+    }
+    // Keep a step visible within 13 characters, including sign and decimal point.
+    let exponent = value.abs().log10().floor();
+    let places = (-step.log10()).ceil();
+    if !(-2.0..6.).contains(&exponent) {
+        let precision = (places + exponent).clamp(2., 5.) as usize;
+        format!("{value:.precision$e}")
     } else {
-        format!("{value:.2}")
+        let precision = places.clamp(2., 10. - exponent.max(0.)) as usize;
+        format!("{value:.precision$}")
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_owned()
     }
 }
 
-fn detail(name: &'static str, value: impl Into<String>) -> impl IntoElement {
-    row()
-        .id(name)
-        .justify_between()
-        .gap_2()
-        .text_color(rgb(MUTED))
-        .child(text!(name))
-        .child(div().text_color(rgb(FG)).child(text!(value.into())))
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    width: Pixels,
+    height: Pixels,
+    chrome: Option<gpui::Tiling>,
+    pub auto_inspector: bool,
+    pub inspector: bool,
+}
+
+impl Layout {
+    pub(super) fn compact_toolbar(self) -> bool {
+        self.width < px(560.)
+    }
+
+    pub(super) fn labeled_toolbar(self) -> bool {
+        self.width >= px(880.)
+    }
+
+    pub(super) fn labeled_footer(self) -> bool {
+        self.width >= px(540.)
+    }
+
+    pub(super) fn compact_inspector(self) -> bool {
+        self.height < px(436.)
+    }
+
+    fn toolbar_height(self) -> Pixels {
+        px(if self.compact_toolbar() { 46. } else { 56. })
+    }
+
+    pub(super) fn viewport_side(self) -> f32 {
+        let width = self.width - px(if self.inspector { inspector::WIDTH } else { 0. });
+        let height = self.height - self.toolbar_height() - px(FOOTER_HEIGHT);
+        f32::from(width.min(height).max(px(0.)))
+    }
+
+    pub(super) fn toolbar_frame(self) -> Div {
+        row()
+            .w_full()
+            .h(self.toolbar_height())
+            .px(px(if self.compact_toolbar() { 6. } else { 14. }))
+            .flex_none()
+            .justify_between()
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+    }
+}
+
+pub(super) fn viewport_frame() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .bg(rgb(0))
+        .overflow_hidden()
 }
 
 impl Study {
-    fn zoom_label(&self) -> String {
-        self.camera.zoom.map_or_else(
-            || "Fit".into(),
-            |z| format!("{}%", number(f64::from(z) * 100.)),
-        )
-    }
-
-    fn histogram(&self) -> Div {
-        let image = &self.frame.source;
-        let histogram = image.histogram;
-        let (low, high) = image.histogram_window(self.requested.window);
-        let plot = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let width = bounds.size.width / BINS as f32;
-                for (index, value) in histogram.into_iter().enumerate() {
-                    let p = (index as f64 + 0.5) / BINS as f64;
-                    let height = bounds.size.height * value;
-                    let bar = Bounds::new(
-                        point(
-                            bounds.origin.x + width * index as f32,
-                            bounds.bottom() - height,
-                        ),
-                        size(width, height),
-                    );
-                    let color = if (low..=high).contains(&p) {
-                        0x669f92
-                    } else {
-                        0x414b52
-                    };
-                    window.paint_quad(fill(bar, rgb(color)));
-                }
-                for edge in [low, high] {
-                    if (0.0..=1.).contains(&edge) {
-                        let x = bounds.origin.x + (bounds.size.width - px(1.)) * edge as f32;
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(x, bounds.origin.y),
-                                size(px(1.), bounds.size.height),
-                            ),
-                            rgb(ACCENT),
-                        ));
-                    }
-                }
-            },
-        );
-        div()
-            .h(px(72.))
-            .bg(rgb(STAGE))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .rounded_md()
-            .overflow_hidden()
-            .child(plot.size_full())
-    }
-
-    fn source_label(&self) -> &'static str {
-        match self.frame.source.source {
-            Source::Cr => "DICOM · CR",
-            Source::Dx => "DICOM · DX",
-            Source::Jpeg => "JPEG",
-            Source::Png => "PNG",
-            Source::TestPattern => "Test pattern",
-        }
-    }
-
-    fn inspector(&self, cx: &Context<Viewer>) -> impl IntoElement {
-        let source = &self.frame.source;
-        let (width, height) = source.dimensions();
-        let photo = if source.mono1() {
-            "MONOCHROME1"
-        } else {
-            "MONOCHROME2"
-        };
-        let display = self.requested;
-        let curve = match display.window.curve() {
-            Curve::Linear => "Linear",
-            Curve::LinearExact => "Linear exact",
-            Curve::Sigmoid => "Sigmoid",
-        };
-        let heading = |name: &'static str| {
-            div()
-                .id(name)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(14.))
-                .child(text!(name))
-        };
-        div()
-            .id("inspector")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(244.))
-            .h_full()
-            .border_l_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .p(px(20.))
-            .gap(px(12.))
-            .child(heading("Window / level"))
-            .child(self.histogram())
-            .child(detail("Width", number(display.window.width())))
-            .child(detail("Level", number(display.window.center())))
-            .child(detail("Curve", curve))
-            .child(
-                row()
-                    .gap_1()
-                    .justify_between()
-                    .child(button(Command::Original, Style::Secondary, true, cx))
-                    .child(button(Command::FullRange, Style::Secondary, true, cx)),
-            )
-            .child(div().my(px(6.)).h(px(1.)).bg(rgb(BORDER)))
-            .child(heading("Image"))
-            .child(detail("Source", self.source_label()))
-            .child(detail("Dimensions", format!("{width} × {height}")))
-            .child(detail("Bit depth", format!("{}-bit", source.bits())))
-            .when(matches!(source.source, Source::Dx | Source::Cr), |el| {
-                el.child(detail("Polarity", photo))
-            })
-            .child(detail("Zoom", self.zoom_label()))
-    }
-
-    fn toolbar(&self, width: Pixels, cx: &Context<Viewer>) -> Div {
+    fn toolbar(&self, layout: Layout, controls: &Controls) -> Div {
         use Command::*;
-        let wide = width >= px(900.);
-        let compact = width < px(580.);
-        let selected = |on| if on { Style::Selected } else { Style::Tool };
-        let tool = |cmd, on, label| button(cmd, selected(on), label, cx);
-        header()
-            .px(px(if compact { 5. } else { 14. }))
-            .justify_between()
+        let width = layout.width;
+        let compact = layout.compact_toolbar();
+        let labeled = layout.labeled_toolbar();
+        let modes = width >= px(720.);
+        layout
+            .toolbar_frame()
+            .child(controls.button(Open, Style::Tool, !compact))
             .child(
                 row()
-                    .when(width >= px(680.), |el| el.child(brand()).child(separator()))
-                    .child(tool(Open, false, !compact)),
+                    .gap(px(if compact { 2. } else { 4. }))
+                    .child(controls.button(
+                        WindowLevel,
+                        Style::Mode(self.tool == Tool::WindowLevel),
+                        modes,
+                    ))
+                    .child(controls.button(Pan, Style::Mode(self.tool == Tool::Pan), modes))
+                    .when(!compact, |el| el.child(separator()))
+                    .child(controls.button(ZoomOut, Style::Tool, false))
+                    .child(controls.button(Fit, Style::Toggle(self.camera.zoom.is_none()), labeled))
+                    .child(controls.button(ZoomIn, Style::Tool, false))
+                    .child(
+                        controls
+                            .button(Actual, Style::Toggle(self.camera.zoom == Some(1.)), true)
+                            .px(px(6.)),
+                    )
+                    .when(!compact, |el| el.child(separator()))
+                    .child(controls.button(Invert, Style::Toggle(self.requested.inverted), labeled))
+                    .child(controls.button(Reset, Style::Tool, labeled)),
             )
             .child(
                 row()
-                    .gap(px(if compact { 0. } else { 3. }))
-                    .child(tool(WindowLevel, self.tool == Tool::WindowLevel, wide))
-                    .child(tool(Pan, self.tool == Tool::Pan, wide))
+                    .gap(px(4.))
+                    .child(controls.button(
+                        Inspector,
+                        Style::Toggle(layout.inspector),
+                        width >= px(960.),
+                    ))
                     .when(!compact, |el| el.child(separator()))
-                    .child(tool(ZoomOut, false, false))
-                    .child(tool(Fit, self.camera.zoom.is_none(), wide))
-                    .child(tool(ZoomIn, false, false))
-                    .when(!compact, |el| {
-                        el.child(tool(Actual, self.camera.zoom == Some(1.), true))
-                    })
-                    .when(!compact, |el| el.child(separator()))
-                    .child(tool(Invert, self.requested.inverted, wide))
-                    .child(tool(Reset, false, wide)),
+                    .child(controls.button(CloseImage, Style::Tool, false)),
             )
-            .child(tool(Clear, false, false))
     }
 
     fn viewport(&self, cx: &Context<Viewer>) -> impl IntoElement {
@@ -313,16 +262,11 @@ impl Study {
             (Tool::Pan, None) => CursorStyle::OpenHand,
             (Tool::Pan, Some(_)) => CursorStyle::ClosedHand,
         };
-        div()
+        viewport_frame()
             .id("viewport")
             .debug_selector(|| "viewport".into())
             .role(Role::Image)
             .aria_label("Grayscale image")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .bg(rgb(0))
-            .overflow_hidden()
             .cursor(cursor)
             .on_scroll(cx.listener(|viewer, event: &gpui::ScrollEvent, _, cx| {
                 let steps = match event.delta {
@@ -339,132 +283,7 @@ impl Study {
 }
 
 impl Viewer {
-    fn landing(&self, height: Pixels, cx: &Context<Self>) -> Div {
-        let small = height < px(460.);
-        let opening = matches!(self.screen, Screen::Opening(_));
-        let (title, hint) = match self.screen {
-            Screen::Opening(_) => (
-                "Opening image…",
-                "Reading and preparing pixels locally.".into(),
-            ),
-            Screen::Failed(problem) => problem.message(),
-            _ => (
-                "Open a radiograph",
-                "Drop a single grayscale DICOM, PNG or JPEG here.".into(),
-            ),
-        };
-        let illustration = div()
-            .mb(px(22.))
-            .flex()
-            .justify_center()
-            .items_center()
-            .when(matches!(self.screen, Screen::Failed(_)), |el| {
-                el.child(icon(WARNING, 0xe0b484, 48.))
-            })
-            .when(!matches!(self.screen, Screen::Failed(_)), |el| {
-                el.child(
-                    svg()
-                        .data(include_bytes!("plate.svg"))
-                        .w(px(158.))
-                        .h(px(122.))
-                        .text_color(rgb(ACCENT)),
-                )
-            });
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .text_center()
-            .px(px(24.))
-            .bg(rgb(STAGE))
-            .when(!small, |el| el.child(illustration))
-            .child(
-                div()
-                    .text_size(px(if small { 20. } else { 26. }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(text!(title)),
-            )
-            .child(
-                div()
-                    .mt(px(8.))
-                    .max_w(px(420.))
-                    .text_color(rgb(MUTED))
-                    .text_size(px(14.))
-                    .child(text!(hint)),
-            )
-            .child(
-                row()
-                    .mt(px(if small { 16. } else { 25. }))
-                    .gap(px(10.))
-                    .when(!opening, |el| {
-                        el.child(button(Command::Open, Style::Primary, true, cx))
-                            .child(button(Command::Pattern, Style::Secondary, true, cx))
-                    })
-                    .when(opening, |el| {
-                        el.child(
-                            button(Command::Clear, Style::Secondary, false, cx)
-                                .aria_label("Cancel opening")
-                                .aria_description("Stop loading this image")
-                                .child(text!("Cancel")),
-                        )
-                    }),
-            )
-    }
-
-    fn footer(&self, width: Pixels, inspector: bool) -> Div {
-        let mut bar = row()
-            .flex_none()
-            .h(px(34.))
-            .px(px(16.))
-            .gap(px(10.))
-            .justify_between()
-            .bg(rgb(PANEL))
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .text_color(rgb(MUTED))
-            .text_size(px(12.));
-        if let Screen::Ready(study) = &self.screen {
-            let display = study.requested;
-            let hint = if let Some(notice) = self.notice {
-                notice.to_owned()
-            } else if display != study.frame.display {
-                "Updating display…".to_owned()
-            } else if !inspector {
-                let values = format!(
-                    "W {}    L {}    {}",
-                    number(display.window.width()),
-                    number(display.window.center()),
-                    study.zoom_label()
-                );
-                if width >= px(520.) {
-                    format!("{}    ·    {values}", study.source_label())
-                } else {
-                    values
-                }
-            } else if study.tool == Tool::Pan {
-                "Drag to pan   ·   Scroll to zoom".to_owned()
-            } else {
-                "Drag right to widen   ·   Drag up to raise level   ·   Scroll to zoom".to_owned()
-            };
-            bar = bar.child(div().min_w_0().truncate().child(text!(hint)));
-        } else {
-            bar = bar.child(text!(self.notice.unwrap_or("Local files only")));
-        }
-        let status = if width >= px(630.) {
-            crate::LIMITATION
-        } else {
-            "Research only"
-        };
-        bar.child(div().flex_none().child(text!(status)))
-    }
-}
-
-impl Render for Viewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn layout(&self, window: &Window) -> Layout {
         let chrome = match window.window_decorations() {
             gpui::Decorations::Client { tiling } if !window.is_fullscreen() => Some(tiling),
             _ => None,
@@ -473,9 +292,250 @@ impl Render for Viewer {
         if chrome.is_some() {
             size.height -= decorations::HEIGHT;
         }
-        let inspector = size.width >= px(860.) && size.height >= px(570.);
+        let auto_inspector = size.width >= px(820.) && size.height >= px(615.);
+        Layout {
+            width: size.width,
+            height: size.height,
+            chrome,
+            auto_inspector,
+            inspector: self.inspector.visible.unwrap_or(auto_inspector),
+        }
+    }
+
+    fn landing(layout: Layout, controls: &Controls, problem: Option<Problem>) -> Div {
+        let small = layout.height < px(520.) || layout.width < px(520.);
+        let (title, hint) = problem.map(Problem::message).unwrap_or_else(|| {
+            (
+                crate::DESCRIPTION,
+                "Drop a grayscale DICOM, PNG or JPEG here.".into(),
+            )
+        });
+        let hero = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .text_center()
+            .px(px(16.))
+            .map(|el| {
+                if problem.is_some() {
+                    el.when(layout.height >= px(400.), |el| {
+                        el.child(icon(WARNING, FG, 42.).mb(px(20.)))
+                    })
+                } else {
+                    el.child(film::Film {
+                        width: if layout.height < px(340.) {
+                            120.
+                        } else if small {
+                            190.
+                        } else {
+                            film::WIDTH
+                        },
+                    })
+                }
+            })
+            .child(
+                div()
+                    .id("title")
+                    .role(if problem.is_some() {
+                        Role::Alert
+                    } else {
+                        Role::Heading
+                    })
+                    .text_size(px(if small { 21. } else { 32. }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(text!(title)),
+            )
+            .child(
+                div()
+                    .mt(px(5.))
+                    .w_full()
+                    .max_w(px(440.))
+                    .debug_selector(|| "hint".into())
+                    .text_color(rgb(MUTED))
+                    .text_size(px(if small { 13. } else { 15. }))
+                    .child(text!(hint)),
+            )
+            .child(
+                row()
+                    .mt(px(if small { 17. } else { 26. }))
+                    .gap(px(10.))
+                    .child(controls.button(Command::Open, Style::Primary, true))
+                    .child(controls.button(Command::Pattern, Style::Secondary, true)),
+            );
+        row().flex_1().justify_center().child(hero)
+    }
+
+    fn footer(&self, layout: Layout, controls: &Controls) -> Div {
+        let width = layout.width;
+        let study = self.screen.study();
+        let opening = matches!(self.screen, Screen::Opening(_));
+        let workspace = opening || study.is_some();
+        let status = study
+            .filter(|s| s.requested != s.frame.display)
+            .map(|_| "Updating display…")
+            .or_else(|| {
+                self.notice.map(|notice| match notice {
+                    Notice::Cancelled => OPEN_CANCELLED,
+                    Notice::PickerUnavailable => "Picker unavailable. Drop a local file.",
+                    Notice::Motion if controls.cx.reduce_motion() => "Reduced motion on",
+                    Notice::Motion => "Reduced motion off",
+                })
+            });
+        let show_label = layout.labeled_footer() || (study.is_none() && status.is_none());
+        let bar = row()
+            .flex_none()
+            .min_w_0()
+            .h(px(if workspace {
+                FOOTER_HEIGHT
+            } else if layout.height < px(520.) {
+                46.
+            } else {
+                58.
+            }))
+            .px(px(if workspace || width < px(520.) {
+                10.
+            } else {
+                18.
+            }))
+            .text_color(rgb(MUTED))
+            .text_size(px(12.))
+            .when(workspace, |el| {
+                el.bg(rgb(PANEL)).border_t_1().border_color(rgb(BORDER))
+            })
+            .when(!opening, |el| {
+                el.child(
+                    controls
+                        .button(Command::Shortcuts, Style::Tool, show_label)
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED)),
+                )
+            });
+        if let Some(message) = status {
+            bar.child(
+                div()
+                    .id("notice")
+                    .role(Role::Status)
+                    .ml(px(8.))
+                    .text_color(rgb(FG))
+                    .child(text!(message)),
+            )
+        } else if let Some(study) = study {
+            bar.child(separator()).child(
+                div()
+                    .ml(px(5.))
+                    .min_w_0()
+                    .truncate()
+                    .child(text!(study.hint(layout))),
+            )
+        } else if opening {
+            bar.child(skeleton::footer(layout))
+        } else {
+            bar
+        }
+    }
+
+    fn drop_target(&self) -> impl IntoElement {
+        let message = match self.screen {
+            Screen::Ready(_) => "Drop to replace image",
+            _ => "Drop one image to open",
+        };
+        row()
+            .absolute()
+            .inset_0()
+            .justify_center()
+            .border_2()
+            .border_color(rgb(FG))
+            .bg(rgba(0x00000099))
+            .child(
+                row()
+                    .id("drop-target")
+                    .role(Role::Status)
+                    .bg(rgb(FG))
+                    .text_color(rgb(STAGE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(15.))
+                    .px(px(20.))
+                    .h(px(46.))
+                    .rounded(px(10.))
+                    .child(text!(message)),
+            )
+            .with_animation(
+                "drop",
+                Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t),
+            )
+    }
+}
+
+impl Study {
+    pub(super) fn zoom_label(&self) -> String {
+        let Some(zoom) = self.camera.zoom else {
+            return Command::Fit.label().into();
+        };
+        let label = format!("{}%", number(f64::from(zoom) * 100., 0.01));
+        if zoom != 1. && label == Command::Actual.label() {
+            // Reserve the exact 100% label for device-pixel scale.
+            format!("{}%", zoom * 100.)
+        } else {
+            label
+        }
+    }
+
+    pub(super) fn source_label(&self) -> &'static str {
+        match self.frame.source.source {
+            Source::Cr => "DICOM · CR",
+            Source::Dx => "DICOM · DX",
+            Source::Jpeg => "JPEG",
+            Source::Png => "PNG",
+            Source::TestPattern => Command::Pattern.label(),
+        }
+    }
+
+    pub(super) fn window_labels(&self) -> (String, String) {
+        let window = self.requested.window;
+        // A level adjustment is also a fraction of the width, even when
+        // the level itself is large.
+        let step = window.width() * WINDOW_STEP;
+        (number(window.width(), step), number(window.center(), step))
+    }
+
+    fn hint(&self, layout: Layout) -> String {
+        if !layout.inspector {
+            let (width, level) = self.window_labels();
+            let values = format!("W {width}    L {level}    {}", self.zoom_label());
+            if layout.width >= px(570.) {
+                format!("{}    ·    {values}", self.source_label())
+            } else {
+                values
+            }
+        } else if !layout.labeled_footer() {
+            format!("{}    ·    {}", self.source_label(), self.zoom_label())
+        } else if self.tool == Tool::Pan {
+            "Drag to pan    ·    Scroll to zoom".into()
+        } else {
+            "Drag right to widen    ·    Drag up to raise the level".into()
+        }
+    }
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let layout = self.layout(window);
+        let entity = cx.entity();
+        let controls = Controls {
+            cx,
+            window,
+            target: Some(&entity),
+            hovered: self.hovered,
+        };
         let root = div()
             .id("viewer")
+            .when(self.shortcuts, |el| el.key_context(SHORTCUTS_CONTEXT))
+            .when(matches!(self.screen, Screen::Opening(_)), |el| {
+                el.key_context(OPENING_CONTEXT)
+            })
             .relative()
             .track_focus(&self.focus)
             .tab_group()
@@ -488,11 +548,25 @@ impl Render for Viewer {
             .text_color(rgb(FG))
             .text_size(px(13.))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
-            .on_action(|_: &NextControl, window, cx| window.focus_next(cx))
-            .on_action(|_: &PreviousControl, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(|viewer, _: &NextControl, window, cx| {
+                window.focus_next(cx);
+                viewer.inspector.reveal_controls(window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &PreviousControl, window, cx| {
+                window.focus_prev(cx);
+                viewer.inspector.reveal_controls(window, cx);
+            }))
+            .on_action(cx.listener(|viewer, page: &ScrollInspector, window, cx| {
+                if viewer.inspector.page(*page, window) {
+                    viewer.focus.focus(window, cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(Self::command))
-            .on_action(cx.listener(|viewer, nudge: &Nudge, _, cx| {
-                viewer.update_study(cx, |study| study.nudge(nudge.0));
+            .on_action(cx.listener(|viewer, step: &WindowStep, _, cx| {
+                if !viewer.shortcuts {
+                    viewer.edit(cx, |study| study.nudge(*step));
+                }
             }))
             // GPUI 0.3 translates file drags after choosing the input modality.
             // Without a real mouse move after a key, hover and on_drop stay
@@ -512,7 +586,6 @@ impl Render for Viewer {
                 viewer.focus.focus(window, cx);
                 viewer.open_paths(paths.paths(), cx);
             }))
-            .drag_over::<ExternalPaths>(|el, _, _, _| el.border_2().border_color(rgb(ACCENT)))
             .on_mouse_move(cx.listener(Self::drag_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -522,35 +595,49 @@ impl Render for Viewer {
                 MouseButton::Left,
                 cx.listener(|viewer, _, _, cx| viewer.end_drag(cx)),
             )
-            .when(chrome.is_some(), |el| {
+            .when(layout.chrome.is_some(), |el| {
                 el.child(decorations::titlebar(window, cx))
             });
-        let root = match &self.screen {
-            Screen::Ready(study) => root.child(study.toolbar(size.width, cx)).child(
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .child(study.viewport(cx))
-                    .when(inspector, |el| el.child(study.inspector(cx))),
-            ),
-            _ => root
-                .child(
-                    header()
-                        .justify_between()
-                        .child(
-                            row().gap(px(10.)).child(brand()).child(separator()).child(
-                                div()
-                                    .text_color(rgb(MUTED))
-                                    .child(text!(crate::DESCRIPTION)),
-                            ),
-                        )
-                        .child(offline()),
+        let root = if self.shortcuts {
+            root.child(
+                shortcuts::guide(
+                    layout.height < px(440.) || layout.width < px(540.),
+                    &controls,
                 )
-                .child(self.landing(size.height, cx)),
+                .with_animation(
+                    "show-guide",
+                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t),
+                ),
+            )
+        } else {
+            let workspace = || row().flex_1().min_h_0();
+            let content = match &self.screen {
+                Screen::Ready(study) => root.child(study.toolbar(layout, &controls)).child(
+                    workspace()
+                        .child(study.viewport(cx))
+                        .child(self.inspector.dock(layout, cx.entity())),
+                ),
+                Screen::Opening(_) => root.child(skeleton::toolbar(layout, &controls)).child(
+                    workspace()
+                        .child(skeleton::viewport(layout))
+                        .when(layout.inspector, |el| {
+                            el.child(self.inspector.panel(layout, &controls, None))
+                        }),
+                ),
+                Screen::Empty => root.child(Self::landing(layout, &controls, None)),
+                Screen::Failed(problem) => {
+                    root.child(Self::landing(layout, &controls, Some(*problem)))
+                }
+            };
+            content.child(self.footer(layout, &controls))
         };
-        root.child(self.footer(size.width, inspector)).when_some(
-            chrome.filter(|_| window.is_resizable() && !window.is_maximized()),
-            |el, tiled| el.children(decorations::handles(tiled)),
-        )
+        root.when(cx.has_active_drag(), |el| el.child(self.drop_target()))
+            .when_some(
+                layout
+                    .chrome
+                    .filter(|_| window.is_resizable() && !window.is_maximized()),
+                |el, tiled| el.children(decorations::handles(tiled)),
+            )
     }
 }
