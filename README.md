@@ -1,11 +1,13 @@
 # Strata
 
-Strata is a native Rust and [GPUI](https://gpui.rs/) desktop app for offline
-chest X-ray research. The goal is to train our own models to assess image
-quality and flag possible abnormalities on consumer hardware.
+Strata is an offline chest X-ray research viewer built with Rust and
+[GPUI](https://gpui.rs/). Open one uncompressed grayscale CR or presentation
+DX DICOM image, or a grayscale PNG or JPEG. Adjust window and level, invert,
+pan and zoom without editing the file.
 
-**Research only.** The current build opens a desktop window. It cannot import
-images, run a model or provide clinical results.
+**Research only.** Strata is not a diagnostic workstation. This build performs
+no automated analysis. Our longer-term goal is to train our own models to
+assess image quality and flag possible abnormalities on consumer hardware.
 
 ## Run locally
 
@@ -19,6 +21,12 @@ cargo run --locked
 
 The first build downloads dependencies. The app runs without a network
 connection, account, dataset or model weights.
+
+Choose **Test pattern** to try the viewer on a generated 12-bit image. Drag
+right to widen the window, scroll to zoom and press `R` to reset. See the
+[viewer guide](docs/viewer.md) for controls, supported files and limits.
+The [dataset review](docs/datasets.md) covers available collections and
+their suitability for future research.
 
 Run `cargo verify` before sending changes. See [Contributing](CONTRIBUTING.md)
 for focused checks, [Architecture](docs/architecture.md) for the offline

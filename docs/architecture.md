@@ -1,35 +1,183 @@
 # Architecture
 
-[The desktop binary](../src/main.rs) creates the GPUI application, opens one
-window and owns its keyboard actions. Closing the last window quits the app.
-On Linux, connect to the desktop session before opening a window. If the
-display server is missing or unreachable, exit with guidance and omit its path.
+[The desktop binary](../src/main.rs) starts GPUI and opens one
+[viewer](../src/viewer.rs). Closing the last window quits the app. On Linux,
+connect to the desktop session before opening a window. If the display server
+is missing or unreachable, exit with guidance and omit its path.
 The [verification tool](../xtask/src/main.rs) is a separate Cargo package.
 It does not ship with the app.
+
+Use the desktop's title bar where available. When a compositor leaves
+[decorations](../src/viewer/decorations.rs) to the app, follow its button
+layout and supported controls. GPUI reports changes to this arrangement
+independently of resize events. Untiled edges handle resizing before the
+image can receive a drag.
 
 ## Offline boundary
 
 The installed app must start and work without a connection, including on
-the first run. Use bundled assets and explicitly installed local models.
-Keep GPUI's default no-op HTTP client. Check new dependencies for background
-requests, crash reporting, automatic updates and first-use downloads.
+the first run. Use bundled assets and keep GPUI's default no-op HTTP client.
+Check new dependencies for background requests, crash reporting, automatic
+updates and first-use downloads.
 
-Opening a study must be an explicit local action. Treat filenames, metadata,
-pixels, thumbnails, derived outputs and raw errors as sensitive. Keep them
-out of logs, window titles, recent-file lists, caches and crash reports.
-Use a short error category and recovery guidance when reporting a failure.
+Opening a file requires a local picker selection or drop. The app neither
+scans the surrounding directory nor follows references in the file. Treat
+filenames, metadata, pixels, thumbnails, derived outputs and raw errors as
+sensitive. Keep them out of logs, window titles, recent-file lists, disk
+caches and crash reports. The UI receives a short error category and offers
+recovery guidance. The app cannot enforce operating system storage policies
+or guarantee erasure of process or GPU memory.
+
+## Ingestion
+
+[Imaging](../src/imaging/mod.rs) has no GPUI dependency. It reads one regular
+file in bounded chunks, checks the [viewer limits](viewer.md#supported-files)
+before allocating sample buffers and dispatches by content. A
+[Part 10 prefix](https://dicom.nema.org/medical/dicom/current/output/chtml/part10/chapter_7.html)
+at byte 128 takes priority because the preamble can resemble another file.
+The [raster path](../src/imaging/raster.rs) checks dimensions and channels
+before decoding. Read through the PNG end marker with checksum verification
+and check EXIF orientation even after the image data. Ignore text and ICC
+profiles. Use strict JPEG decoding because recovery can fill a truncated scan
+even if the file has an end marker. Reject animations, required rotations
+or flips, and trailing bytes after either format.
+
+The [DICOM reader](../src/imaging/dicom/reader.rs) uses
+[VynaDCM core](https://docs.rs/vyna-dcm-core/0.6.1/vyna_dcm_core/) for the
+dictionary, value representations, transfer syntaxes and UIDs. A small
+borrowed reader limits parsing to the supported subset. We evaluated
+[dicom-parser 0.10.1](https://docs.rs/dicom-parser/0.10.1/dicom_parser/).
+Its dependency graph failed the repository's unmaintained-crate check for
+[encoding](https://rustsec.org/advisories/RUSTSEC-2021-0153.html) and
+[chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html). Reassess a
+maintained general reader before extending the transfer syntax list.
+
+1. Read group 0002 as Explicit VR Little Endian, validate the declared group
+   length, and select the data set encoding from its Transfer Syntax UID.
+   Require matching file and data set SOP Class and Instance UIDs. Only
+   [CR and presentation DX storage](https://dicom.nema.org/medical/dicom/current/output/chtml/part04/sect_B.5.html)
+   enter the display path.
+2. Require ordered, unique top-level elements and check lengths against
+   remaining bytes. Skip defined-length values by length. Walk undefined
+   [sequences and items](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_7.5.html)
+   by delimiter so an embedded icon cannot supply the main pixels. Limit
+   traversal to 65,536 headers and 32 nested undefined-length containers.
+   Keep a temporary sorted index of borrowed top-level slices. Interpret
+   only display-related fields and the UIDs used for consistency checks.
+   Limit text reads to 1,024 bytes per field and decimal magnitudes to 10⁹.
+   The reader does not validate the entire information object.
+3. [Decode](../src/imaging/dicom.rs) the exact expected pixel length, allowing
+   the final even-length pad byte. Mask unused high bits, preserve the
+   [stored values](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/chapter_8.html)
+   as immutable 16-bit codes and interpret signed samples at their stored
+   precision. Discard the file bytes and identifiers after decoding.
+
+## Display pipeline
+
+Exclude [pixel padding](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.5.html)
+in the stored domain, then apply slope and intercept. Reject all-padding
+images and rescaling that loses the precision of a stored step. Without a
+VOI transform, [CR](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_A.2.3.html)
+uses an identity window over the [possible modality range](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.html),
+including for negative slopes. The histogram and **Full range** use the
+observed non-padding values. A constant image maps to mid-gray in this mode.
+
+Build a lookup table over the stored codes for the selected
+[VOI function](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.2.html).
+The [window implementation](../src/imaging/window.rs) shares one interval
+between the grayscale mapping and histogram markers. LINEAR is the
+default when the function is absent or
+[empty](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_7.4.5.html).
+It uses the half-sample center offset and a width-one threshold. Scale to
+the output range before dividing so exact half-gray steps round consistently.
+LINEAR_EXACT and SIGMOID have separate mappings.
+
+Use the first paired center and width even if a table is also offered.
+Reject table-only VOI and unsupported transformations.
+[Presentation DX](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.11.3.html)
+requires a VOI transform, so a usable pair is mandatory here. Invert
+MONOCHROME1 once. A supplied presentation LUT shape must agree with the
+photometric interpretation. Pixel Intensity Relationship Sign describes
+acquisition and does not control display. User inversion is independent.
+Padding remains black.
+
+[The camera](../src/viewer/camera.rs) applies the row-to-column pitch ratio
+from [Pixel Spacing](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_10.7.html),
+then Imager Pixel Spacing, Nominal Scanned Pixel Spacing or the integer
+[Pixel Aspect Ratio](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.3.3.html).
+Skip empty fields and zero spacing on a one-pixel axis. For
+[PNG pHYs](https://www.w3.org/TR/png-3/#11pHYs) and
+[JPEG JFIF](https://www.w3.org/Graphics/JPEG/jfif.pdf), divide horizontal
+by vertical density to get the same pitch ratio. Accept ratios from 0.01
+through 100 and default to square pixels when no ratio is available.
+The UI preserves the encoded orientation and makes no laterality inference.
+Zoom accounts for screen density. Snap the painted origin to a device pixel
+so centering in an odd-sized viewport cannot resample a 100% view.
+
+## Responsiveness and memory
+
+The [background executor](https://gpui.rs/docs/concepts/async/) runs file I/O,
+decode, histogram generation and grayscale remapping. A single worker
+derives its next job from the current selection or the gap between requested
+and displayed settings. The foreground owns the screen and last completed
+frame. A drag can show intermediate frames. A discrete change such as reset
+or inversion invalidates superseded work. A new selection or cancellation
+also releases the prior image. Late results, including errors, cannot
+change their replacement or dismiss a newer picker. Block checks permit
+cooperative cancellation. A blocking read or codec call can finish later.
+
+[The viewport](../src/viewer/ui.rs) paints an opaque BGRA8
+[RenderImage](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/assets.rs#L42-L80)
+on a clipped canvas. It passes the entire destination to
+[paint_image](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/window.rs#L5917-L6029)
+to avoid rounding a cropped source rectangle to whole texels. Pan, zoom and
+resize reuse the texture. Grayscale changes replace it and request eviction
+of the old atlas entry. GPUI handles upload during paint. Upload errors are
+reported only if the failing frame is still current.
+
+GPUI 0.3 uses linear texture filtering for scaling in
+[Metal](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui_platform_apple/src/shaders.metal#L744-L753),
+[wgpu](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs#L1201-L1206)
+and [Direct3D 11](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui_renderer_d3d11/src/directx_renderer.rs#L1110-L1118).
+This means interpolation happens **after** windowing to 8 bits. Fit can
+hide fine detail. For a rendering regression check, use a square-pixel
+generated target at 100% and compare the visible region of a GPUI headless
+capture with the same region of the display buffer. Exercise odd and even
+viewport sizes, inversion and different screen densities. This checks the
+framebuffer, without making assumptions about a physical monitor.
+
+At the pixel cap, stored samples use 32 MiB and each display buffer uses
+64 MiB. Peak usage also includes file bytes, decoder scratch space, overlapping
+frames and GPU textures. Measure on target adapters before raising limits
+or introducing tiling. The [dataset guide](datasets.md) explains how to pick
+representative generated sizes.
+
+## Interaction choices
+
+- [OHIF](https://docs.ohif.org/user-guide/viewer/toolbar/) separates active
+  tools and provides a full reset. Strata exposes window/level and pan,
+  keeps scroll zoom available in either mode and follows
+  [RadiAnt's drag directions](https://www.radiantviewer.com/dicom-viewer-manual/change_brightness_contrast.html).
+- [Weasis](https://weasis.org/en/tutorials/lut/) prioritizes file presets.
+  The viewer keeps the opening window recoverable and distinguishes
+  [fit, pixel zoom and calibrated size](https://weasis.org/en/tutorials/zoom/).
+  Only the first two are implemented.
+- [3D Slicer](https://slicer.readthedocs.io/en/v5.12.0/user_guide/modules/dicom.html)
+  indexes studies for multi-file navigation. A one-image workflow lets
+  Strata avoid a persistent database of file locations and study metadata.
 
 ## When analysis is added
 
-Keep image decoding, preprocessing and inference independent of GPUI. Start
-with Rust modules and extract a crate when an actual consumer needs the boundary.
+Keep preprocessing and inference independent of GPUI. Start with Rust
+modules and extract a crate when an actual consumer needs the boundary.
 Keep training tools and their dependencies outside the desktop process.
+No ML framework, tensor layout, model format or inference runtime is selected.
 
-1. Validate format, dimensions, frame counts and allocation sizes before
-   decoding untrusted input. Preserve the source pixels. A display adjustment
+1. Define and test a [versioned input contract](models.md#bring-a-model-to-the-desktop)
+   from preserved samples and the required metadata. A display adjustment
    must never silently change model input.
-2. Run decoding and inference on bounded background workers. Invalidate
-   outstanding work when the study changes and discard stale completions.
+2. Use explicitly installed local models. Run inference on bounded background
+   workers with the same cancellation and stale-result guarantees as opening.
 3. Report image quality separately from possible findings. Represent unavailable,
    unsupported, failed and completed evaluation as distinct states. Clear prior
    results before starting a new study. A missing model cannot yield an all-clear.

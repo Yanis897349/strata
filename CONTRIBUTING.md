@@ -10,6 +10,8 @@ and Clippy specified in [rust-toolchain.toml](rust-toolchain.toml).
   standalone Metal compiler is optional.
 - **Linux** needs a graphics driver and a Wayland or X11 session to open a window.
   Follow [GPUI's package list](https://gpui.rs/docs/platforms/linux/) for your distribution.
+  The native file picker uses the XDG desktop portal with a file chooser
+  backend for your desktop. If it is unavailable, drop a local file instead.
 - **Windows** needs the MSVC Rust toolchain, C++ build tools and Windows SDK.
   See [GPUI installation](https://gpui.rs/docs/installation/).
 
@@ -32,6 +34,15 @@ to read the same file. Keep dependency updates focused and commit `Cargo.lock`.
 After a successful build, `cargo run --frozen` uses Cargo's local cache. This
 only restricts Cargo. Check the executable separately to verify offline behavior.
 
+For a [viewer](docs/viewer.md) smoke test, start the built binary offline and
+open **Test pattern**. Change the window and level, invert, pan and resize.
+Check that **Fit** keeps the grayscale changes and **Reset** undoes them.
+Cancel the file picker and verify that the image stays visible. Drop an empty
+temporary file. The error should replace the image without showing a path.
+Use only generated files for picker and drop checks. On Wayland, check the
+title bar, move and resize gestures with a compositor that expects the app
+to draw the window controls.
+
 CI runs the repository checks on Markdown-only pull requests. Other changes
 also run the dependency checks, full suite and a no-display startup test on
 Ubuntu. Review the [dependency exceptions](deny.toml) when updating GPUI.
@@ -48,7 +59,8 @@ or check earlier commits. CI runs after upload.
 ## Documentation
 
 Keep the [README](README.md) focused on purpose, status and the first run.
-Use this guide for procedures, [architecture](docs/architecture.md) for design
+Use this guide for procedures, the [viewer guide](docs/viewer.md) for controls
+and supported inputs, [architecture](docs/architecture.md) for design
 constraints, [model development](docs/models.md) for experiments and
 [AGENTS.md](AGENTS.md) for agent-specific instructions.
 
