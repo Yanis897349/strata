@@ -69,12 +69,12 @@ impl Dimensions {
 }
 
 /// Vertical pitch divided by horizontal pitch. No physical calibration.
-fn row_aspect(vertical: f64, horizontal: f64) -> Result<f32> {
+fn row_aspect(vertical: f64, horizontal: f64) -> Result<f64> {
     let ratio = vertical / horizontal;
     if vertical <= 0. || horizontal <= 0. || !(0.01..=100.).contains(&ratio) {
         return Err(Error::Invalid);
     }
-    Ok(ratio as f32)
+    Ok(ratio)
 }
 
 pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Radiograph> {
@@ -99,12 +99,20 @@ pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Radiograph> {
     if file.read(&mut [0]).map_err(|_| Error::Read)? != 0 {
         return Err(Error::Read);
     }
+    decode(&bytes, cancel)
+}
+
+/// Decode one complete in-memory file with the same limits as the file picker.
+pub fn decode(bytes: &[u8], cancel: &AtomicBool) -> Result<Radiograph> {
     check_cancel(cancel)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(Error::TooLarge);
+    }
     // A Part 10 preamble may also be valid in another format.
     if bytes.get(128..132) == Some(b"DICM") {
         dicom::decode(&bytes[132..], cancel)
     } else {
-        raster::decode(&bytes, cancel)
+        raster::decode(bytes, cancel)
     }
 }
 
@@ -112,7 +120,8 @@ pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Radiograph> {
 pub enum Source {
     Cr,
     Dx,
-    Png,
+    // Preserve the encoded depth even when the decoder expands packed samples.
+    Png { depth: png::BitDepth },
     Jpeg,
     TestPattern,
 }
@@ -184,12 +193,12 @@ impl Encoding {
 }
 
 pub struct Radiograph {
-    pub source: Source,
+    source: Source,
     size: Dimensions,
-    pub row_aspect: f32,
-    pub original: Display,
-    pub full_range: WindowLevel,
-    pub histogram: [f32; BINS],
+    row_aspect: f64,
+    original: Display,
+    full_range: WindowLevel,
+    histogram: [f32; BINS],
     encoding: Encoding,
     // Exactly the stored bits, before signed interpretation, rescale or VOI.
     samples: Vec<u16>,
@@ -199,7 +208,7 @@ impl Radiograph {
     fn from_samples(
         source: Source,
         size: Dimensions,
-        row_aspect: f32,
+        row_aspect: f64,
         encoding: Encoding,
         samples: Vec<u16>,
         preset: Option<WindowLevel>,
@@ -256,6 +265,31 @@ impl Radiograph {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.size.width, self.size.height)
+    }
+
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    /// Keep enough precision to distinguish adjacent 32-bit PNG densities.
+    pub fn row_aspect(&self) -> f64 {
+        self.row_aspect
+    }
+
+    pub fn original(&self) -> Display {
+        self.original
+    }
+
+    pub fn full_range(&self) -> WindowLevel {
+        self.full_range
+    }
+
+    pub fn histogram(&self) -> &[f32; BINS] {
+        &self.histogram
+    }
+
+    pub(crate) fn stored_codes(&self) -> &[u16] {
+        &self.samples
     }
 
     pub fn bits(&self) -> u16 {

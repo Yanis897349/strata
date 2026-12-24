@@ -1,0 +1,17 @@
+{
+  "filename": "quality-v1.onnx",
+  "sha256": "b75ba265f9f2e72abeea6cc9dda80dce405b3444b77b6951d6668d53ded11870",
+  "max_model_bytes": 16777216,
+  "side": 512,
+  "max_aspect": [4, 3],
+  "min_stddev": 8,
+  "lung_mean": [0.06, 0.65],
+  "rib_energy": [0.001, 0.12],
+  "clavicle_span": [0.04, 0.32],
+  "rotation_cutoff": 0.20,
+  "verification": {
+    "absolute_tolerance": 0.0001,
+    "validation_sha256": "6c5ee410a883cc08e08a3d728d8df306df8353aeb4c9f3bdeadc05bd42123f59",
+    "published_records_sha256": "90bff931eac66b65680d68b79ac70966cceef904993513b0bfde1904acad804e"
+  }
+}

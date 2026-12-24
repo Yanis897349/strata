@@ -38,6 +38,7 @@ fn png(bytes: &[u8], cancel: &AtomicBool) -> Result<Radiograph> {
     let mut decoder = Decoder::new_with_options(&mut input, options);
     let header = decoder.read_header_info().map_err(failure)?;
     let size = Dimensions::new(header.width, header.height)?;
+    let encoded_depth = header.bit_depth;
     decoder.set_transformations(Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(failure)?;
     if reader.info().animation_control.is_some() {
@@ -73,7 +74,9 @@ fn png(bytes: &[u8], cancel: &AtomicBool) -> Result<Radiograph> {
         data.into_iter().map(u16::from).collect()
     };
     Radiograph::from_samples(
-        Source::Png,
+        Source::Png {
+            depth: encoded_depth,
+        },
         size,
         aspect,
         Encoding::unsigned(depth as u16),
@@ -85,7 +88,7 @@ fn png(bytes: &[u8], cancel: &AtomicBool) -> Result<Radiograph> {
 
 // zune-jpeg skips JFIF density. Only a JFIF APP0 immediately following
 // SOI defines this field. Do not search for markers in compressed data.
-fn jfif_aspect(bytes: &[u8]) -> Result<f32> {
+fn jfif_aspect(bytes: &[u8]) -> Result<f64> {
     if !bytes.starts_with(&[0xff, 0xd8, 0xff, 0xe0]) || bytes.get(6..11) != Some(b"JFIF\0") {
         return Ok(1.);
     }

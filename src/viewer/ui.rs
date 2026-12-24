@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use super::{controls::*, *};
-use crate::imaging::{Error, MAX_FILE, MAX_PIXELS, MAX_SIDE, Source};
+use strata::imaging::{Error, MAX_FILE, MAX_PIXELS, MAX_SIDE, Source};
 
 pub(super) const STAGE: u32 = 0x090909;
 pub(super) const PANEL: u32 = 0x121212;
@@ -113,13 +113,26 @@ pub(super) fn number(value: f64, step: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dock {
+    Hidden,
+    Inspector,
+    Quality(assessment::Panel),
+}
+
+impl Dock {
+    pub(super) fn is_quality(self) -> bool {
+        matches!(self, Self::Quality(_))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     width: Pixels,
     height: Pixels,
     chrome: Option<gpui::Tiling>,
     pub auto_inspector: bool,
-    pub inspector: bool,
+    pub dock: Dock,
 }
 
 impl Layout {
@@ -139,12 +152,21 @@ impl Layout {
         self.height < px(436.)
     }
 
+    pub(super) fn dock_visible(self) -> bool {
+        self.dock != Dock::Hidden
+    }
+
     fn toolbar_height(self) -> Pixels {
         px(if self.compact_toolbar() { 46. } else { 56. })
     }
 
     pub(super) fn viewport_side(self) -> f32 {
-        let width = self.width - px(if self.inspector { inspector::WIDTH } else { 0. });
+        let width = self.width
+            - px(if self.dock_visible() {
+                inspector::WIDTH
+            } else {
+                0.
+            });
         let height = self.height - self.toolbar_height() - px(FOOTER_HEIGHT);
         f32::from(width.min(height).max(px(0.)))
     }
@@ -208,7 +230,7 @@ impl Study {
                     .gap(px(4.))
                     .child(controls.button(
                         Inspector,
-                        Style::Toggle(layout.inspector),
+                        Style::Toggle(layout.dock == Dock::Inspector),
                         width >= px(960.),
                     ))
                     .when(!compact, |el| el.child(separator()))
@@ -220,7 +242,7 @@ impl Study {
         let camera = self.camera;
         let source = &self.frame.source;
         let (width, height) = source.dimensions();
-        let image = size(width as f32, height as f32 * source.row_aspect);
+        let image = size(width as f32, height as f32 * source.row_aspect() as f32);
         let texture = self.frame.texture.clone();
         let viewport = self.viewport.clone();
         let viewer = cx.weak_entity();
@@ -293,12 +315,19 @@ impl Viewer {
             size.height -= decorations::HEIGHT;
         }
         let auto_inspector = size.width >= px(820.) && size.height >= px(615.);
+        let dock = if let Some(panel) = self.screen.study().and_then(|s| s.quality_panel) {
+            Dock::Quality(panel)
+        } else if self.inspector.visible.unwrap_or(auto_inspector) {
+            Dock::Inspector
+        } else {
+            Dock::Hidden
+        };
         Layout {
             width: size.width,
             height: size.height,
             chrome,
             auto_inspector,
-            inspector: self.inspector.visible.unwrap_or(auto_inspector),
+            dock,
         }
     }
 
@@ -412,12 +441,14 @@ impl Viewer {
                         .text_color(rgb(MUTED)),
                 )
             });
-        if let Some(message) = status {
+        let bar = if let Some(message) = status {
             bar.child(
                 div()
                     .id("notice")
                     .role(Role::Status)
                     .ml(px(8.))
+                    .min_w_0()
+                    .truncate()
                     .text_color(rgb(FG))
                     .child(text!(message)),
             )
@@ -427,13 +458,24 @@ impl Viewer {
                     .ml(px(5.))
                     .min_w_0()
                     .truncate()
-                    .child(text!(study.hint(layout))),
+                    .child(text!(study.readout(layout))),
             )
         } else if opening {
             bar.child(skeleton::footer(layout))
         } else {
             bar
-        }
+        };
+        bar.when(study.is_some(), |bar| {
+            bar.child(div().flex_1()).child(
+                controls
+                    .button(
+                        Command::Quality,
+                        Style::Disclosure(layout.dock.is_quality()),
+                        true,
+                    )
+                    .text_size(px(12.)),
+            )
+        })
     }
 
     fn drop_target(&self) -> impl IntoElement {
@@ -484,11 +526,11 @@ impl Study {
     }
 
     pub(super) fn source_label(&self) -> &'static str {
-        match self.frame.source.source {
+        match self.frame.source.source() {
             Source::Cr => "DICOM · CR",
             Source::Dx => "DICOM · DX",
             Source::Jpeg => "JPEG",
-            Source::Png => "PNG",
+            Source::Png { .. } => "PNG",
             Source::TestPattern => Command::Pattern.label(),
         }
     }
@@ -501,21 +543,17 @@ impl Study {
         (number(window.width(), step), number(window.center(), step))
     }
 
-    fn hint(&self, layout: Layout) -> String {
-        if !layout.inspector {
-            let (width, level) = self.window_labels();
-            let values = format!("W {width}    L {level}    {}", self.zoom_label());
-            if layout.width >= px(570.) {
-                format!("{}    ·    {values}", self.source_label())
-            } else {
-                values
-            }
-        } else if !layout.labeled_footer() {
-            format!("{}    ·    {}", self.source_label(), self.zoom_label())
-        } else if self.tool == Tool::Pan {
-            "Drag to pan    ·    Scroll to zoom".into()
+    fn readout(&self, layout: Layout) -> String {
+        let zoom = self.zoom_label();
+        if layout.dock == Dock::Inspector {
+            return format!("{}    ·    {zoom}", self.source_label());
+        }
+        let (width, level) = self.window_labels();
+        let values = format!("W {width}    L {level}    {zoom}");
+        if layout.width >= px(570.) {
+            format!("{}    ·    {values}", self.source_label())
         } else {
-            "Drag right to widen    ·    Drag up to raise the level".into()
+            values
         }
     }
 }
@@ -532,6 +570,9 @@ impl Render for Viewer {
         };
         let root = div()
             .id("viewer")
+            .when(!self.shortcuts && layout.dock.is_quality(), |el| {
+                el.key_context(QUALITY_CONTEXT)
+            })
             .when(self.shortcuts, |el| el.key_context(SHORTCUTS_CONTEXT))
             .when(matches!(self.screen, Screen::Opening(_)), |el| {
                 el.key_context(OPENING_CONTEXT)
@@ -621,7 +662,7 @@ impl Render for Viewer {
                 Screen::Opening(_) => root.child(skeleton::toolbar(layout, &controls)).child(
                     workspace()
                         .child(skeleton::viewport(layout))
-                        .when(layout.inspector, |el| {
+                        .when(layout.dock_visible(), |el| {
                             el.child(self.inspector.panel(layout, &controls, None))
                         }),
                 ),

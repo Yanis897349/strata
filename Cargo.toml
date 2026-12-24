@@ -27,12 +27,20 @@ dbg_macro = "warn"
 [lints]
 workspace = true
 
+[[example]]
+name = "check_quality"
+test = true
+
 [dependencies]
 gpui.workspace = true
 # Compile Metal shaders at startup so development doesn't require Xcode's Metal tools.
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 png = "0.18.1"
+rten = { version = "0.28.0", default-features = false, features = ["onnx_format"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 vyna-dcm-core = "0.6.1"
 # Use the same decoder as image, with strict scan validation enabled.
 zune-jpeg = "0.5.17"

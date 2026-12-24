@@ -55,3 +55,8 @@ __pycache__/
 *.[mM][lL][mM][oO][dD][eE][lL]
 *.[mM][lL][mM][oO][dD][eE][lL][cC]
 *.[mM][lL][pP][aA][cC][kK][aA][gG][eE]
+
+# Private research archives and exports.
+*.[zZ][iI][pP]
+*.[zZ][iI][pP].part
+*.[oO][nN][nN][xX].data

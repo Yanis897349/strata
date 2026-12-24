@@ -1,5 +1,5 @@
 use gpui::{
-    AnimationExt, App, BoxShadow, Div, Entity, FontWeight, MenuItem, Role, SharedString,
+    AnimationExt, AnyView, App, BoxShadow, Div, Entity, FontWeight, MenuItem, Role, SharedString,
     SpringAnimation, SpringConfig, Stateful, Svg, Window, div, prelude::*, px, rgb, svg, text,
 };
 
@@ -78,7 +78,7 @@ impl Command {
             ),
             Pan => (
                 "Pan",
-                "Drag to move the image",
+                "Drag to pan, scroll to zoom",
                 Some(
                     "M7 13V5a1.65 1.65 0 0 1 3.3 0v5-6.5a1.65 1.65 0 0 1 3.3 0V10 5a1.65 1.65 0 0 1 3.3 0v6-3.5a1.65 1.65 0 0 1 3.3 0V14a7.5 7.5 0 0 1-13.5 4.5l-4-5.8c-1.3-2 1.2-3.6 2.8-1.6L7 13Z",
                 ),
@@ -116,6 +116,26 @@ impl Command {
                     "M4.5 4h15A1.5 1.5 0 0 1 21 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5v-13A1.5 1.5 0 0 1 4.5 4Z M14.5 4v16",
                 ),
             ),
+            Quality => (
+                "Quality",
+                "Inspiration and rotation for adult PA X-rays",
+                Some(
+                    "M3 9V5a2 2 0 0 1 2-2h4 M15 3h4a2 2 0 0 1 2 2v4 M21 15v4a2 2 0 0 1-2 2h-4 M9 21H5a2 2 0 0 1-2-2v-4 M6 12h3l2-5 3 10 2-5h2",
+                ),
+            ),
+            ConfirmQuality => (
+                "Confirm & check",
+                "Confirm the upright adult PA view and check inspiration and rotation locally",
+                None,
+            ),
+            RetryQuality => ("Retry check", "Run the local checks again", None),
+            QualityDetails => (
+                "Quality details",
+                "Hide quality details",
+                Some("M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18 M12 11v5 M12 7.8v.2"),
+            ),
+            CloseQuality => ("Close quality", "Return to the viewer", Some(CLOSE)),
+            CancelQuality => ("Cancel check", "Stop the quality check", Some(CLOSE)),
             Shortcuts => (
                 "Shortcuts",
                 SHORTCUTS_TITLE,
@@ -132,20 +152,47 @@ impl Command {
     }
 }
 
-struct Tip(SharedString);
+#[derive(Clone)]
+struct Tip {
+    content: SharedString,
+    shortcut: Option<String>,
+    clearance: f32,
+}
+
+pub(super) fn tooltip(
+    content: SharedString,
+    shortcut: Option<String>,
+    clearance: f32,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let tip = Tip {
+        content,
+        shortcut,
+        clearance,
+    };
+    move |_, cx| cx.new(|_| tip.clone()).into()
+}
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let bubble = row()
+            .debug_selector(|| "tooltip".into())
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_md()
             .px_2()
             .py_1()
+            .gap(px(8.))
             .text_size(px(12.))
+            .line_height(px(17.))
             .text_color(rgb(FG))
-            .child(text!(self.0.clone()))
+            .child(div().max_w(px(256.)).child(text!(self.content.clone())))
+            .when_some(self.shortcut.clone(), |el, key| {
+                el.child(keycap(key).flex_none())
+            });
+        // GPUI anchors either edge to the pointer. Leave room for the hovered
+        // label when the tooltip flips above or below it.
+        div().py(px(self.clearance)).child(bubble)
     }
 }
 
@@ -156,6 +203,7 @@ pub(super) enum Style {
     Tool,
     Mode(bool),
     Toggle(bool),
+    Disclosure(bool),
     Preset,
     Step,
 }
@@ -186,10 +234,20 @@ pub(super) fn transition(on: bool) -> SpringAnimation<bool> {
 
 impl Controls<'_> {
     pub fn button(&self, command: Command, style: Style, show_label: bool) -> Stateful<Div> {
+        self.button_with_hint(command, style, show_label, None)
+    }
+
+    pub fn button_with_hint(
+        &self,
+        command: Command,
+        style: Style,
+        show_label: bool,
+        hint: Option<SharedString>,
+    ) -> Stateful<Div> {
         let (label, description, path) = command.details();
         let (bg, fg) = match style {
             Style::Primary | Style::Mode(true) => (Some(FG), STAGE),
-            Style::Toggle(true) => (Some(0x2a2a2a), FG),
+            Style::Toggle(true) | Style::Disclosure(true) => (Some(0x2a2a2a), FG),
             Style::Secondary | Style::Preset => (Some(0x1c1c1c), FG),
             _ => (None, 0xd0d0d0),
         };
@@ -229,17 +287,16 @@ impl Controls<'_> {
         let Some(target) = self.target else {
             return button;
         };
+        let description = hint.unwrap_or_else(|| description.into());
         let shortcut = command.shortcut(self.cx);
-        let tip: SharedString = match &shortcut {
-            Some(key) => format!("{description}   {key}").into(),
-            None => description.into(),
-        };
         let hover = self.hovered == Some(command);
         let button = button
             .debug_selector(move || label.to_owned())
             .role(Role::Button)
             .aria_label(label)
-            .when(description != label, |b| b.aria_description(description))
+            .when(description != label, |b| {
+                b.aria_description(description.clone())
+            })
             .when_some(shortcut.clone(), |b, key| b.aria_keyshortcuts(key))
             .tab_index(0)
             .cursor_pointer()
@@ -260,7 +317,13 @@ impl Controls<'_> {
                     }),
             )
             .child(
+                // GPUI keeps the displayed tooltip until its owner leaves.
+                // Replace the hover layer when the hint changes, preserving button focus.
                 div()
+                    .id(description.clone())
+                    .when(style != Style::Primary, |el| {
+                        el.tooltip(tooltip(description, shortcut.clone(), side / 2. + 6.))
+                    })
                     .absolute()
                     .inset_0()
                     .rounded(px(radius))
@@ -269,6 +332,7 @@ impl Controls<'_> {
             );
         let button = match style {
             Style::Mode(on) => button.aria_toggled(on.into()),
+            Style::Disclosure(on) => button.aria_expanded(on),
             Style::Toggle(on) => {
                 let button = if command == Command::Inspector {
                     button.aria_expanded(on)
@@ -298,14 +362,15 @@ impl Controls<'_> {
                             .text_color(rgb(0x505050))
                             .border_color(rgb(0xc7c7c7)),
                     ),
-                    (_, Command::Shortcuts | Command::ReduceMotion | Command::CancelOpen) => {
-                        b.child(keycap(key))
-                    }
+                    (
+                        _,
+                        Command::Shortcuts
+                        | Command::Quality
+                        | Command::ReduceMotion
+                        | Command::CancelOpen,
+                    ) => b.child(keycap(key)),
                     _ => b,
                 }
-            })
-            .when(style != Style::Primary, |b| {
-                b.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
             })
             .on_click(
                 self.window

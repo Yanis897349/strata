@@ -224,7 +224,7 @@ fn preset(fields: &Fields, source: Source) -> Result<Option<WindowLevel>> {
     Ok(first)
 }
 
-fn pixel_aspect(fields: &Fields, size: Dimensions) -> Result<f32> {
+fn pixel_aspect(fields: &Fields, size: Dimensions) -> Result<f64> {
     for tag in [
         PIXEL_SPACING,
         IMAGER_PIXEL_SPACING,

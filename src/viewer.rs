@@ -1,3 +1,4 @@
+mod assessment;
 mod camera;
 mod controls;
 mod decorations;
@@ -25,12 +26,13 @@ use gpui::{
     px,
 };
 
-use crate::imaging::{self, Display, Radiograph};
 use camera::{Camera, Viewport};
+use strata::imaging::{self, Display, Radiograph};
 
 gpui::actions!(strata, [CloseWindow, Quit, NextControl, PreviousControl]);
 
 const OPENING_CONTEXT: &str = "Opening";
+const QUALITY_CONTEXT: &str = "Quality";
 const SHORTCUTS_CONTEXT: &str = "Shortcuts";
 const WINDOW_STEP: f64 = 0.01;
 
@@ -54,6 +56,12 @@ enum Command {
     Reset,
     Adjust(WindowStep),
     Inspector,
+    Quality,
+    CloseQuality,
+    QualityDetails,
+    ConfirmQuality,
+    RetryQuality,
+    CancelQuality,
     Shortcuts,
     ReduceMotion,
 }
@@ -108,6 +116,7 @@ pub fn install(cx: &mut App) {
             ("a", FullRange),
             ("r", Reset),
             ("d", Inspector),
+            ("q", Quality),
             ("?", Shortcuts),
             ("m", ReduceMotion),
         ]
@@ -115,6 +124,7 @@ pub fn install(cx: &mut App) {
     );
     cx.bind_keys([
         KeyBinding::new("escape", CancelOpen, Some(OPENING_CONTEXT)),
+        KeyBinding::new("escape", CloseQuality, Some(QUALITY_CONTEXT)),
         KeyBinding::new("escape", CloseShortcuts, Some(SHORTCUTS_CONTEXT)),
         KeyBinding::new(close, CloseWindow, None),
         KeyBinding::new(quit, Quit, None),
@@ -152,6 +162,7 @@ pub fn install(cx: &mut App) {
             Reset.menu_item(),
             MenuItem::separator(),
             Inspector.menu_item(),
+            Quality.menu_item(),
             Shortcuts.menu_item(),
             ReduceMotion.menu_item(),
         ]),
@@ -181,7 +192,7 @@ impl Job {
             Self::Open(Input::Pattern) => (Arc::new(Radiograph::test_pattern(cancel)?), None),
             Self::Adjust(source, display) => (source, Some(display)),
         };
-        let display = display.unwrap_or(source.original);
+        let display = display.unwrap_or(source.original());
         let pixels = source.render(display, cancel)?;
         let texture = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
         Ok(Frame {
@@ -212,17 +223,21 @@ struct Study {
     viewport: Rc<Cell<Viewport>>,
     tool: Tool,
     drag: Option<Drag>,
+    quality_panel: Option<assessment::Panel>,
+    quality: assessment::State,
 }
 
 impl Study {
     fn new(frame: Frame) -> Self {
         Self {
             requested: frame.display,
+            quality: assessment::State::for_image(&frame.source),
             frame,
             camera: Camera::default(),
             viewport: Rc::default(),
             tool: Tool::WindowLevel,
             drag: None,
+            quality_panel: None,
         }
     }
 
@@ -295,6 +310,44 @@ enum Notice {
     Motion,
 }
 
+// Cancel immediately, but keep the slot occupied until the callback. Dropping
+// a task alone cannot stop synchronous work already in progress.
+#[derive(Default)]
+struct Worker {
+    token: Option<Arc<AtomicBool>>,
+}
+
+impl Worker {
+    fn busy(&self) -> bool {
+        self.token.is_some()
+    }
+
+    fn start(&mut self) -> Arc<AtomicBool> {
+        assert!(!self.busy(), "only one job per worker");
+        let token = Arc::new(AtomicBool::new(false));
+        self.token = Some(token.clone());
+        token
+    }
+
+    fn cancel(&self) {
+        if let Some(token) = &self.token {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn finish(&mut self) -> bool {
+        self.token
+            .take()
+            .is_some_and(|token| !token.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 pub struct Viewer {
     focus: FocusHandle,
     screen: Screen,
@@ -303,9 +356,9 @@ pub struct Viewer {
     hovered: Option<Command>,
     notice: Option<Notice>,
     picker: Option<Task<()>>,
-    // The running worker owns this token until its UI callback. Dropping
-    // a task alone cannot stop synchronous work already in progress.
-    active: Option<Arc<AtomicBool>>,
+    // Display adjustments and quality checks cancel independently.
+    display: Worker,
+    analysis: Worker,
 }
 
 impl Viewer {
@@ -328,7 +381,8 @@ impl Viewer {
             hovered: None,
             notice: None,
             picker: None,
-            active: None,
+            display: Worker::default(),
+            analysis: Worker::default(),
         }
     }
 
@@ -367,12 +421,6 @@ impl Viewer {
         }
     }
 
-    fn cancel_work(&self) {
-        if let Some(cancel) = &self.active {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
     // Only an explicit user selection supersedes an outstanding picker.
     fn select(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.picker = None;
@@ -384,7 +432,8 @@ impl Viewer {
         self.inspector.reset_scroll();
         self.shortcuts = false;
         self.hovered = None;
-        self.cancel_work();
+        self.display.cancel();
+        self.analysis.cancel();
         if let Screen::Ready(study) = std::mem::replace(&mut self.screen, screen) {
             cx.drop_image(study.frame.texture, None);
         }
@@ -399,7 +448,7 @@ impl Viewer {
     // Derive the next job from the screen. There is no separate queue of
     // settings or images to keep in sync with the latest user request.
     fn schedule(&mut self, cx: &mut Context<Self>) {
-        if self.active.is_some() {
+        if self.display.busy() {
             return;
         }
         let job = match &mut self.screen {
@@ -412,8 +461,7 @@ impl Viewer {
             }
             _ => return,
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.active = Some(cancel.clone());
+        let cancel = self.display.start();
         let worker = cx
             .background_executor()
             .spawn(async move { job.run(&cancel) });
@@ -427,11 +475,7 @@ impl Viewer {
     fn finish(&mut self, result: Result<Frame, imaging::Error>, cx: &mut Context<Self>) {
         // Only the running job can call finish. Its own cancellation token
         // invalidates successes and failures, even after the worker returned.
-        if self
-            .active
-            .take()
-            .is_some_and(|cancel| !cancel.load(Ordering::Relaxed))
-        {
+        if self.display.finish() {
             match result {
                 Ok(frame) => match &mut self.screen {
                     Screen::Opening(None) => {
@@ -461,7 +505,7 @@ impl Viewer {
             // A continuous drag benefits from incremental frames. A discrete
             // command (especially reset or inversion) supersedes older work.
             if study.drag.is_none() || study.requested == study.frame.display {
-                self.cancel_work();
+                self.display.cancel();
             }
             self.schedule(cx);
         }
@@ -512,11 +556,38 @@ impl Viewer {
                     self.notice = Some(Notice::Motion);
                 }
             }
-            Inspector => {
+            QualityDetails => {
+                if let Screen::Ready(study) = &mut self.screen
+                    && let Some(panel) = &mut study.quality_panel
+                {
+                    panel.toggle_details();
+                    self.inspector.reset_scroll();
+                    cx.notify();
+                }
+            }
+            ConfirmQuality | RetryQuality | CancelQuality => self.quality_action(*command, cx),
+            Quality | CloseQuality | Inspector => {
                 self.end_drag(cx);
                 self.notice = None;
-                self.inspector.release_focus(&self.focus, window, cx);
-                self.inspector.visible = Some(!self.layout(window).inspector);
+                let dock = self.layout(window).dock;
+                let Screen::Ready(study) = &mut self.screen else {
+                    return;
+                };
+                if *command == CloseQuality && !dock.is_quality() {
+                    return;
+                }
+                if *command == Inspector {
+                    self.inspector.visible = Some(dock != ui::Dock::Inspector);
+                }
+                if *command == Quality && !dock.is_quality() {
+                    study.quality_panel = Some(assessment::Panel::Summary);
+                } else {
+                    study.quality_panel = None;
+                    self.cancel_analysis();
+                }
+                self.hovered = None;
+                self.focus.focus(window, cx);
+                self.inspector.reset_scroll();
                 cx.notify();
             }
             CloseImage | CancelOpen => {
@@ -533,12 +604,14 @@ impl Viewer {
             Fit => self.edit(cx, |s| s.camera = Camera::default()),
             Actual => self.edit(cx, |s| s.camera.actual_pixels()),
             Invert => self.edit(cx, |s| s.requested.inverted ^= true),
-            Original => self.edit(cx, |s| s.requested.window = s.frame.source.original.window),
-            FullRange => self.edit(cx, |s| s.requested.window = s.frame.source.full_range),
+            Original => self.edit(cx, |s| {
+                s.requested.window = s.frame.source.original().window
+            }),
+            FullRange => self.edit(cx, |s| s.requested.window = s.frame.source.full_range()),
             Adjust(step) => self.edit(cx, |s| s.step_window(step)),
             Reset => self.edit(cx, |s| {
                 s.camera = Camera::default();
-                s.requested = s.frame.source.original;
+                s.requested = s.frame.source.original();
                 s.tool = Tool::WindowLevel;
             }),
         }
@@ -590,11 +663,5 @@ impl Viewer {
         {
             cx.notify();
         }
-    }
-}
-
-impl Drop for Viewer {
-    fn drop(&mut self) {
-        self.cancel_work();
     }
 }

@@ -65,10 +65,14 @@ pub(super) fn guide(compact: bool, controls: &Controls) -> Div {
             row()
                 .justify_between()
                 .child(
-                    div()
+                    row()
+                        .gap(px(9.))
                         .text_size(px(if compact { 16. } else { 19. }))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(text!(SHORTCUTS_TITLE)),
+                        .child(text!(SHORTCUTS_TITLE))
+                        .when_some(Shortcuts.shortcut(controls.cx), |el, key| {
+                            el.child(keycap(key))
+                        }),
                 )
                 .child(controls.button(CloseShortcuts, Style::Tool, false)),
         )
@@ -86,7 +90,7 @@ pub(super) fn guide(compact: bool, controls: &Controls) -> Div {
                     FullRange,
                 ]))
                 .child(column([
-                    ZoomIn, ZoomOut, Fit, Actual, Reset, Inspector, Shortcuts,
+                    ZoomIn, ZoomOut, Fit, Actual, Reset, Inspector, Quality,
                 ])),
         )
         .child(
