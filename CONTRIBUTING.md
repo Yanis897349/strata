@@ -29,7 +29,7 @@ to read the same file. Keep dependency updates focused and commit `Cargo.lock`.
 | Rust or build configuration | Run `cargo verify`. It adds formatting, Clippy, workspace tests and a build without test features. |
 | Window or input | Iterate with `cargo test --locked -p strata`. Launch the binary with networking blocked, resize the window and close it via the native controls and keyboard. |
 | Dependencies | Review `cargo tree --locked --workspace -e normal` and run `cargo deny --workspace --locked check advisories sources` with the [CI version](.github/workflows/ci.yml) of cargo-deny. |
-| Model or preprocessing | Follow the [evaluation protocol](docs/models.md). Include the baseline, changed variable, hardware and limits of the comparison. |
+| Model or preprocessing | Run the [pipeline checks](docs/models.md#check-the-pipeline) on generated inputs. Follow the [evaluation protocol](docs/models.md#bring-a-model-to-the-desktop) for an export change. Include the baseline, changed variable, hardware and limits of the comparison. |
 
 After a successful build, `cargo run --frozen` uses Cargo's local cache. This
 only restricts Cargo. Check the executable separately to verify offline behavior.
@@ -39,11 +39,16 @@ open **Test pattern**. Change the window and level, invert, pan and resize.
 Check that **Fit** keeps the grayscale changes and **Reset** undoes them.
 Cancel the file picker and verify that the image stays visible. Drop an empty
 temporary file. The error should replace the image without showing a path.
+Press `Q` on **Test pattern** and verify that analysis is unsupported.
+With a generated 8-bit grayscale PNG, check that analysis waits for confirmation,
+closing a pending check cancels it and choosing another file clears the result.
 Use only generated files for picker and drop checks. On Wayland, check the
 title bar, move and resize gestures with a compositor that expects the app
 to draw the window controls.
 
-CI runs the repository checks on Markdown-only pull requests. Other changes
+CI uses generated inputs only and never needs the research environment or
+installed weights. Run the Python suite separately. CI runs the repository
+checks on Markdown-only pull requests. Other changes
 also run the dependency checks, full suite and a no-display startup test on
 Ubuntu. Review the [dependency exceptions](deny.toml) when updating GPUI.
 Check native behavior on affected systems and name any platform you couldn't exercise.
@@ -61,7 +66,8 @@ or check earlier commits. CI runs after upload.
 Keep the [README](README.md) focused on purpose, status and the first run.
 Use this guide for procedures, the [viewer guide](docs/viewer.md) for controls
 and supported inputs, [architecture](docs/architecture.md) for design
-constraints, [model development](docs/models.md) for experiments and
+constraints, [model development](docs/models.md) for experiments,
+the [model card](docs/quality-v1.md) for measured evidence and
 [AGENTS.md](AGENTS.md) for agent-specific instructions.
 
 Edit the existing guide when a decision changes. Add a page for a distinct

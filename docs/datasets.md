@@ -1,10 +1,40 @@
 # Choosing chest X-ray data
 
-This is a review of provider documentation as of 23 December 2026. No
-collection has been acquired, approved for use or tested in Strata. The
-desktop app has no dataset client. Use generated images for development and
-keep approved research data in its own environment under the
-[model development rules](models.md#data-handling).
+We used two public collections for the [quality v1 experiment](quality-v1.md).
+The remaining entries are candidates reviewed in December 2026. The desktop
+has no dataset client. Use generated images for development and keep research
+data in its own environment under the [model development rules](models.md#data-handling).
+
+## Data used for quality v1
+
+Paritt Wongtrakool and Khaisang Chousangsuntorn released both datasets in
+2026 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Both
+come from Golden Jubilee Medical Center, Mahidol University, Thailand.
+
+- [DeepInspire](https://doi.org/10.5281/zenodo.24286276) provides 223 original
+  adult PA images, inspiration labels and manual lung and ninth posterior rib
+  masks. The release does not fully describe adjudication of the binary labels.
+  The nine technologists' test readings are a separate reference.
+- [STRAIGHT](https://doi.org/10.5281/zenodo.24873182) provides 648 upright
+  PA images from 538 adult volunteers. We used the medial clavicle and spinal
+  landmark coordinates. We merged the two rotation directions. The visual
+  readings from 20 radiographers are separate from the geometric definition.
+  The authors describe the method in *STRAIGHT: A landmark-based deep
+  learning framework for automated assessment of sagittal rotation in
+  posteroanterior chest radiographs*, listed as submitted to *Radiography*
+  in the data release.
+
+The [loader](../training/data.py) pins each data archive by size and SHA-256.
+We downloaded only the data archives. We resized and standardized images,
+combined left and right masks, derived geometric scores and revised the
+development partitions to prevent leakage. No provider weights enter the
+model. Keep attribution, license and change notices with permitted derivatives.
+The providers do not endorse this work. The repository distributes no
+radiographs, private records or trained weights.
+
+The collections share highly similar images despite different resolutions
+and identifiers. See the [joint split audit](quality-v1.md#cohort-audit).
+Never use one as an external test of the other.
 
 ## Decide what the data must test
 

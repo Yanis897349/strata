@@ -106,10 +106,13 @@ pub(super) fn viewport(layout: Layout) -> Div {
 
 pub(super) fn footer(layout: Layout) -> Div {
     row()
-        .ml(px(8.))
+        .flex_1()
+        .mx(px(8.))
         .gap(px(8.))
         .child(block(if layout.labeled_footer() { 102. } else { 18. }, 11.))
         .child(separator())
-        .child(block(if layout.inspector { 172. } else { 84. }, 10.))
-        .child(block(52., 10.))
+        .child(block(if layout.dock_visible() { 42. } else { 84. }, 10.))
+        .child(block(32., 10.))
+        .child(div().flex_1())
+        .child(block(88., 11.))
 }

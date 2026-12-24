@@ -117,7 +117,7 @@ so centering in an odd-sized viewport cannot resample a 100% view.
 ## Responsiveness and memory
 
 The [background executor](https://gpui.rs/docs/concepts/async/) runs file I/O,
-decode, histogram generation and grayscale remapping. A single worker
+decode, histogram generation and grayscale remapping. One display worker
 derives its next job from the current selection or the gap between requested
 and displayed settings. The foreground owns the screen and last completed
 frame. A drag can show intermediate frames. A discrete change such as reset
@@ -183,8 +183,9 @@ representative generated sizes.
   distinguish closing the guide, cancelling a load and closing an image.
 - [Short transitions](https://learn.microsoft.com/en-us/windows/apps/design/motion/timing-and-easing)
   give feedback on controls. The inspector can reverse direction mid-slide.
-  Its width changes the viewport without blending image frames or queuing
-  new grayscale work. [Reduced motion](https://www.w3.org/WAI/WCAG22/Understanding/animation-from-interactions.html)
+  While closing, the dock remembers which panel to draw without holding on
+  to the study. Its width changes the viewport without blending image frames
+  or queuing new grayscale work. [Reduced motion](https://www.w3.org/WAI/WCAG22/Understanding/animation-from-interactions.html)
   skips the transitions and keeps the loading placeholders still. This setting
   lasts for the current session.
 - [OHIF](https://docs.ohif.org/user-guide/viewer/toolbar/) separates active
@@ -199,21 +200,45 @@ representative generated sizes.
   indexes studies for multi-file navigation. A one-image workflow lets
   Strata avoid a persistent database of file locations and study metadata.
 
-## When analysis is added
+## Local quality checks
 
-Keep preprocessing and inference independent of GPUI. Start with Rust
-modules and extract a crate when an actual consumer needs the boundary.
-Keep training tools and their dependencies outside the desktop process.
-No ML framework, tensor layout, model format or inference runtime is selected.
+The desktop and [parity probe](../examples/check_quality.rs) share the same
+[imaging](../src/imaging/mod.rs) and [quality](../src/quality.rs) library.
+They build the [versioned input](models.md#bring-a-model-to-the-desktop)
+from immutable stored samples. The PNG decoder preserves the original bit
+depth and checks pixel aspect before casting to display precision. A packed
+image expanded for display cannot enter as native 8-bit. Eligibility belongs
+to the study. Display settings, textures, metadata text and file paths never
+enter the graph.
 
-1. Define and test a [versioned input contract](models.md#bring-a-model-to-the-desktop)
-   from preserved samples and the required metadata. A display adjustment
-   must never silently change model input.
-2. Use explicitly installed local models. Run inference on bounded background
-   workers with the same cancellation and stale-result guarantees as opening.
-3. Report image quality separately from possible findings. Represent unavailable,
-   unsupported, failed and completed evaluation as distinct states. Clear prior
-   results before starting a new study. A missing model cannot yield an all-clear.
+Rust embeds the [same contract](../training/quality-v1.json) Python reads
+for input geometry, plausibility limits, rotation cutoff and artifact
+identity. The inspiration cutoff comes from the graph. Only explicit
+confirmation in the [quality panel](../src/viewer/assessment.rs) starts
+a check. Read a local regular file of at most 16 MiB from an absolute path,
+compare its SHA-256 with the compiled pin and give those same bytes to
+[RTen](https://docs.rs/rten/0.28.0/rten/struct.Model.html).
+The ONNX graph is self-contained. This keeps inference in Rust, with one CPU
+thread for graph execution, no Python process, runtime download or model
+discovery. Training and the private evaluation probe are separate tools.
 
-Test these boundaries with synthetic inputs. For example, start study A,
-switch to B, then finish A. B must never show A's output, even momentarily.
+Display and analysis use the same [worker lifecycle](../src/viewer.rs)
+with independent cancellation tokens. Check for cancellation between rows
+and around blocking operations. A running kernel can finish after
+cancellation. Hold the slot until its callback returns and accept the
+result only for the original source, a live token and a pending request. A later confirmation can wait
+in the new study. Replacing the selection drops the prior result. Closing
+the panel cancels pending work and preserves completed checks for that image.
+
+The panel keeps the view confirmation, current status and research warning
+visible. Hovering over a result shows its measurement. The info button
+reveals the same values and contextual help by keyboard or pointer. Assistive
+technology can read these details even when collapsed. Changing a hint
+dismisses its tooltip without moving button focus.
+
+Missing, incompatible, failed, cancelled and unsupported checks have distinct
+messages. The panel and command handler share the same action for each state,
+so a retry cannot confirm a new image. Reject invalid graph outputs. Each
+anatomical estimate can be inconclusive independently. The UI exposes neither
+disease findings nor an overall pass. Test replacement, cancellation and
+failures with generated inputs.

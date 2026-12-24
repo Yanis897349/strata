@@ -14,7 +14,7 @@ While an image opens, gray placeholders reserve space for the image and
 controls. Choose **Cancel** or press `Esc` in the viewer to dismiss the load.
 A read or codec already running may take time to return.
 
-**Research only.** Strata makes no quality assessment or diagnostic findings.
+**Research only.** Strata makes no diagnostic findings.
 The viewer keeps no study library, creates no thumbnails on disk and leaves
 the file unchanged. Use approved local storage. Operating system file dialogs,
 recent items, cloud sync, mounted volumes and screenshots are outside Strata's
@@ -35,14 +35,16 @@ control. An image may contain identifying text in the pixels.
 | Full range | `A` stretches the lowest and highest non-padding values in this image to the ends of the grayscale ramp. A single intensity maps to mid-gray. |
 | Reset | `R` restores fit, the opening grayscale settings and the window/level tool. |
 | Show or hide the inspector | `D` |
+| Open or close image quality | `Q` or **Quality** in the footer |
 | Show keyboard shortcuts | `?` opens the guide. Press `?` or `Esc` to return to the same view. |
 | Reduce motion | Press `M` or use the switch in **Shortcuts** to keep the opening illustration and loading placeholders still and skip transitions for this session. |
-| Close image | `Esc` returns to the opening screen. |
+| Close image | `Esc` closes an open guide or quality panel first, then the image. |
 | Close window | `Ctrl+W` or `⌘W` quits the app. |
 
 Use `Tab` and `Shift+Tab` to move between buttons. Press `Enter` or `Space`
-to activate one. In narrow windows, hover over a toolbar icon for its
-action and shortcut.
+to activate one. Hover over a toolbar control for its gesture or shortcut.
+The footer shows the zoom and, when the adjustment controls are hidden,
+the window width (**W**) and level (**L**).
 
 The inspector opens automatically when there is room. Once you show or hide
 it yourself, Strata keeps that choice until you quit. In a short window,
@@ -55,6 +57,50 @@ The histogram and grayscale ramp show the input range before windowing
 and inversion. The highlighted bars mark the selected window. Bar heights
 use a square-root scale so small peaks remain visible. **Updating display**
 means the previous rendering is still visible.
+
+## Image quality
+
+After [local installation](models.md#install-locally), open an **upright adult
+posteroanterior (PA)** chest X-ray in its original orientation. Press `Q`,
+check the view and choose **Confirm & check**. Strata cannot verify the age,
+projection, anatomy or orientation for you. Even a non-radiograph can produce
+measurements. Keep pediatric, portable AP, supine and lateral views out of
+this workflow.
+
+Quality v1 accepts native 8-bit grayscale PNGs with square pixels, at least
+512 pixels on both axes and a width-to-height ratio from 3:4 to 4:3.
+Absent pixel spacing defaults to square. The viewer accepts more formats
+than the model. DICOM, JPEG, packed PNG, 16-bit PNG and **Test pattern**
+are display-only. Converting an unsupported file does not establish suitability.
+
+The two checks use the original samples. Windowing, inversion, pan and zoom
+leave the results unchanged. **Low inspiration** estimates how much of the
+ninth posterior ribs lies outside the lungs. **Rotation** estimates asymmetry
+between the medial clavicles and the spine. Each can return
+
+- **Flagged** when the measurement reaches the research cutoff.
+- **Below cutoff** when the measurement falls below it. Problems can still be missed.
+- **Inconclusive** when contrast or estimated anatomy fails a plausibility check.
+
+Hover over a result for its geometric index and cutoff. The **Quality details**
+info button explains the current check or how to resolve a problem. Click it
+or focus it and press `Enter` or `Space` to keep the explanation and both
+readings visible. Closing the panel collapses the details.
+
+The numbers describe anatomy and carry no probability interpretation.
+Decisions use full precision. If the two values round to the same three
+decimals, the panel says the index is near the cutoff. No flag establishes
+a diagnosis, a need for another exposure or overall image quality.
+See the [evidence and limitations](quality-v1.md).
+
+Missing or damaged models and failed checks produce no measurement.
+After installing or repairing the model, select **Retry check**.
+An unsupported or low-contrast image cannot be retried by changing the
+display. Open another eligible image to run a new check.
+
+**Cancel check**, closing the panel or switching to the inspector with `D`
+discards a pending result. Reopen the panel to see a completed check. Opening
+another image clears it. Strata keeps results in memory only.
 
 ## Supported files
 

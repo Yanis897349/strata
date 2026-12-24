@@ -1,6 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod imaging;
 mod viewer;
 
 use gpui::{App, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size};

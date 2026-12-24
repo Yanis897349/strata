@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use gpui::{
     AnimationExt, App, Bounds, Div, Entity, FocusHandle, FontFeatures, FontWeight, ScrollHandle,
     Stateful, Window, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px,
@@ -8,13 +10,13 @@ use super::{
     Command, ScrollInspector, Study, Viewer, WindowStep,
     controls::{Controls, Style, transition},
     skeleton::block,
-    ui::{BORDER, FG, Layout, MUTED, PANEL, row},
+    ui::{BORDER, Dock, FG, Layout, MUTED, PANEL, row},
 };
-use crate::imaging::{BINS, Curve, Source};
+use strata::imaging::{BINS, Curve, Source};
 
 pub(super) const WIDTH: f32 = 256.;
 const STEPPER_WIDTH: f32 = 164.;
-const ROW_HEIGHT: f32 = Style::Step.height();
+pub(super) const ROW_HEIGHT: f32 = Style::Step.height();
 const PLOT_HEIGHT: f32 = 82.;
 const PRESET_GAP: f32 = 8.;
 
@@ -91,16 +93,15 @@ impl Inspector {
     }
 }
 
-fn heading(title: &'static str, placeholder: f32, loading: bool) -> Stateful<Div> {
+pub(super) fn heading(title: &'static str, placeholder: Option<f32>) -> Stateful<Div> {
     let heading = row()
         .id(title)
         .h(px(23.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_size(px(14.));
-    if loading {
-        heading.child(block(placeholder, 12.))
-    } else {
-        heading.child(text!(title))
+    match placeholder {
+        Some(width) => heading.child(block(width, 12.)),
+        None => heading.child(text!(title)),
     }
 }
 
@@ -113,7 +114,7 @@ fn detail_row(name: &'static str) -> Stateful<Div> {
         .text_color(rgb(MUTED))
 }
 
-fn detail(name: &'static str, value: impl Into<String>) -> Stateful<Div> {
+pub(super) fn detail(name: &'static str, value: impl Into<String>) -> Stateful<Div> {
     detail_row(name)
         .child(text!(name))
         .child(div().text_color(rgb(FG)).child(text!(value.into())))
@@ -169,7 +170,7 @@ fn stepper(
 impl Study {
     fn histogram(&self) -> Div {
         let image = &self.frame.source;
-        let histogram = image.histogram;
+        let histogram = *image.histogram();
         let (low, high) = image.histogram_window(self.requested.window);
         let plot = canvas(
             |_, _, _| (),
@@ -229,7 +230,48 @@ impl Inspector {
     ) -> Stateful<Div> {
         let loading = study.is_none();
         let compact = layout.compact_inspector();
+        let name = if loading {
+            "loading-inspector"
+        } else {
+            "inspector"
+        };
+        let panel = div()
+            .id(name)
+            .debug_selector(move || name.into())
+            .w(px(WIDTH))
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .overflow_hidden()
+            .when(!loading, |el| el.track_scroll(&self.scroll))
+            .when_some(controls.target.filter(|_| !loading), |el, target| {
+                el.overflow_y_scroll()
+                    .track_focus(&self.focus)
+                    .tab_stop(false)
+                    .on_scroll(
+                        controls
+                            .window
+                            .listener_for(target, |viewer, _, window, cx| {
+                                if viewer.inspector.scroll.max_offset().y > px(0.) {
+                                    viewer.inspector.release_focus(&viewer.focus, window, cx);
+                                }
+                            }),
+                    )
+            })
+            .font_features(FontFeatures(vec![("tnum".into(), 1)].into()));
         let padding = if compact { 12. } else { 20. };
+        let section =
+            div()
+                .p(px(padding))
+                .flex()
+                .flex_col()
+                .gap(px(if compact { 7. } else { 12. }));
+        if let (Some(study), Dock::Quality(mode)) = (study, layout.dock) {
+            return panel.child(study.quality_section(section, controls, mode));
+        }
+
         let inner = WIDTH - 1. - 2. * padding;
         let source = study.map(|study| &study.frame.source);
         let (width, level) = study.map(Study::window_labels).unzip();
@@ -250,12 +292,11 @@ impl Inspector {
                     .into_any_element()
             }
         };
-        let adjustments = div()
-            .p(px(padding))
-            .flex()
-            .flex_col()
-            .gap(px(if compact { 7. } else { 12. }))
-            .child(heading(Command::WindowLevel.label(), 96., loading))
+        let adjustments = section
+            .child(heading(
+                Command::WindowLevel.label(),
+                loading.then_some(96.),
+            ))
             .when(!compact, |el| el.child(histogram().my(px(5.))))
             .child(stepper(
                 "Width",
@@ -287,7 +328,7 @@ impl Inspector {
             .p(px(20.))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .child(heading("Image", 48., loading).mb(px(10.)))
+            .child(heading("Image", loading.then_some(48.)).mb(px(10.)))
             .child(field("Source", study.map(Study::source_label), (42., 68.)))
             .child(field("Dimensions", dimensions, (72., 82.)))
             .child(field(
@@ -297,7 +338,7 @@ impl Inspector {
             ))
             .child(field("Zoom", study.map(Study::zoom_label), (34., 28.)))
             .when_some(
-                source.filter(|s| matches!(s.source, Source::Dx | Source::Cr)),
+                source.filter(|s| matches!(s.source(), Source::Dx | Source::Cr)),
                 |el, source| {
                     let value = if source.mono1() {
                         "MONOCHROME1"
@@ -307,39 +348,7 @@ impl Inspector {
                     el.child(detail("Polarity", value))
                 },
             );
-        let name = if loading {
-            "loading-inspector"
-        } else {
-            "inspector"
-        };
-        div()
-            .id(name)
-            .debug_selector(move || name.into())
-            .w(px(WIDTH))
-            .h_full()
-            .flex_none()
-            .border_l_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .overflow_hidden()
-            .when(!loading, |el| el.track_scroll(&self.scroll))
-            .when_some(controls.target.filter(|_| !loading), |el, target| {
-                el.overflow_y_scroll()
-                    .track_focus(&self.focus)
-                    .tab_stop(false)
-                    .on_scroll(
-                        controls
-                            .window
-                            .listener_for(target, |viewer, _, window, cx| {
-                                if viewer.inspector.scroll.max_offset().y > px(0.) {
-                                    viewer.inspector.release_focus(&viewer.focus, window, cx);
-                                }
-                            }),
-                    )
-            })
-            .font_features(FontFeatures(vec![("tnum".into(), 1)].into()))
-            .child(adjustments)
-            .child(details)
+        panel.child(adjustments).child(details)
     }
 
     pub fn dock(&self, layout: Layout, viewer: Entity<Viewer>) -> impl IntoElement + use<> {
@@ -353,9 +362,9 @@ impl Inspector {
             .overflow_hidden()
             .with_spring(
                 ("inspector-dock", u32::from(layout.auto_inspector)),
-                transition(layout.inspector).with_epsilon(0.001),
+                transition(layout.dock_visible()).with_epsilon(0.001),
                 move |dock, t| {
-                    let interactive = layout.inspector && t.0 == 1.;
+                    let interactive = layout.dock_visible() && t.0 == 1.;
                     dock.w(px(WIDTH * t.0))
                         .when(t.0 > 0., |el| {
                             el.child(Panel {
@@ -379,6 +388,16 @@ struct Panel {
 
 impl RenderOnce for Panel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // During the closing slide, keep painting the outgoing panel without
+        // retaining its study. GPUI drops this state when the dock reaches zero.
+        let mut layout = self.layout;
+        let painted = window.use_state(cx, |_, _| Cell::new(layout.dock));
+        if layout.dock_visible() {
+            painted.read(cx).set(layout.dock);
+        } else {
+            layout.dock = painted.read(cx).get();
+        }
+
         let viewer = self.viewer.read(cx);
         let controls = Controls {
             cx,
@@ -388,6 +407,6 @@ impl RenderOnce for Panel {
         };
         viewer
             .inspector
-            .panel(self.layout, &controls, viewer.screen.study())
+            .panel(layout, &controls, viewer.screen.study())
     }
 }

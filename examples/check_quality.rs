@@ -1,0 +1,157 @@
+//! Development-only parity probe. The desktop never invokes a subprocess.
+use std::{
+    hint::black_box,
+    io::{self, Read, Write},
+    process::ExitCode,
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use strata::{
+    imaging::{self, MAX_FILE, MAX_PIXELS},
+    quality::{self, Network},
+};
+
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn load() -> Result<Network, &'static str> {
+    Network::installed(&CANCEL).map_err(|_| "Cannot load the pinned model")
+}
+
+// A redirected file also passes a terminal check. Only accept pipes on the
+// POSIX hosts supported by the training pipeline.
+#[cfg(unix)]
+fn is_pipe(handle: impl std::os::fd::AsFd) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    handle
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| meta.file_type().is_fifo())
+}
+
+#[cfg(not(unix))]
+fn is_pipe(_: impl Sized) -> bool {
+    false
+}
+
+#[test]
+#[cfg(unix)]
+fn rejects_regular_files_in_the_parity_protocol() {
+    let (read, write) = io::pipe().expect("pipe");
+    assert!(is_pipe(read) && is_pipe(write));
+    assert!(!is_pipe(tempfile::tempfile().expect("file")));
+}
+
+// Exchange one file at a time with Python over private pipes. No file paths,
+// thumbnails, predictions or tensors are written to disk by this probe.
+fn compare() -> Result<(), &'static str> {
+    if !is_pipe(io::stdin()) || !is_pipe(io::stdout()) {
+        return Err("Expected private evaluation pipes");
+    }
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    // Old probes reject this version marker as an oversized file. Check the
+    // compiled rules and viewer bounds before accepting any image bytes.
+    let mut version = [0; 4];
+    input
+        .read_exact(&mut version)
+        .map_err(|_| "Missing protocol version")?;
+    if &version != b"SQA1" {
+        return Err("Unsupported protocol version");
+    }
+    let model = load()?;
+    output
+        .write_all(&quality::contract_digest())
+        .and_then(|_| output.write_all(&MAX_FILE.to_le_bytes()))
+        .and_then(|_| output.write_all(&MAX_PIXELS.to_le_bytes()))
+        .and_then(|_| output.flush())
+        .map_err(|_| "Closed pipe")?;
+    loop {
+        let mut header = [0; 4];
+        input
+            .read_exact(&mut header)
+            .map_err(|_| "Incomplete header")?;
+        let length = u32::from_le_bytes(header);
+        if length == 0 {
+            return Ok(());
+        }
+        if u64::from(length) > MAX_FILE {
+            return Err("Input exceeds viewer limits");
+        }
+        let mut bytes = vec![0; length as usize];
+        input
+            .read_exact(&mut bytes)
+            .map_err(|_| "Incomplete file")?;
+        let image = imaging::decode(&bytes, &CANCEL).map_err(|_| "Decode failed")?;
+        let tensor = quality::prepare(&image, &CANCEL).map_err(|_| "Unsupported input")?;
+        let result = model
+            .predict(&tensor, &CANCEL)
+            .map_err(|_| "Inference failed")?;
+        let assessment = result.assessment();
+        let mut response = tensor.digest().to_vec();
+        for value in result.measurements() {
+            response.extend(value.to_le_bytes());
+        }
+        for decision in [assessment.inspiration, assessment.rotation] {
+            response.push(decision.map_or(255, |m| u8::from(m.flagged())));
+        }
+        output
+            .write_all(&response)
+            .and_then(|_| output.flush())
+            .map_err(|_| "Closed pipe")?;
+    }
+}
+
+fn benchmark() -> Result<(), &'static str> {
+    let (w, h) = (2788, 2446);
+    let pixels = image::GrayImage::from_fn(w, h, |x, y| {
+        image::Luma([((x / 11 + y / 7 + (x * y) % 29) % 256) as u8])
+    });
+    let mut file = Vec::new();
+    PngEncoder::new(&mut file)
+        .write_image(&pixels, w, h, ExtendedColorType::L8)
+        .map_err(|_| "Fixture generation failed")?;
+    let image = imaging::decode(&file, &CANCEL).map_err(|_| "Fixture decode failed")?;
+    let start = Instant::now();
+    let model = load()?;
+    let predict = || {
+        let input = quality::prepare(&image, &CANCEL).map_err(|_| "Input failed")?;
+        let scores = model
+            .predict(&input, &CANCEL)
+            .map_err(|_| "Inference failed")?;
+        black_box(scores.assessment());
+        Ok::<(), &'static str>(())
+    };
+    predict()?;
+    let cold = start.elapsed().as_secs_f64() * 1000.;
+    let mut warm = [0.; 101];
+    for ms in &mut warm {
+        let start = Instant::now();
+        predict()?;
+        *ms = start.elapsed().as_secs_f64() * 1000.;
+    }
+    warm.sort_unstable_by(f64::total_cmp);
+    println!(
+        "RTen CPU, ms, batch 1, cold {cold:.2}, 101 warm median {:.2}, p95 {:.2}",
+        warm[50], warm[95]
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("compare") => compare(),
+        Some("bench") => benchmark(),
+        _ => Err("Expected bench or compare"),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
