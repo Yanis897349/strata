@@ -12,7 +12,7 @@ use crate::Result;
 
 const DICOM_PREFIX: &str = "DICM";
 
-pub fn check() -> Result<BTreeSet<PathBuf>> {
+pub(super) fn check() -> Result<BTreeSet<PathBuf>> {
     let root = git(&["rev-parse", "--show-toplevel"])?;
     env::set_current_dir(root.trim_end_matches(['\r', '\n']))?;
     check_index()?;
@@ -75,7 +75,7 @@ fn check_index() -> Result<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut blob = child.stdout.take().expect("piped stdout");
+        let mut blob = child.stdout.take().ok_or("Missing Git output pipe")?;
         let header = check_header(&mut blob);
         // Drain without buffering a potentially large blob in memory.
         let drained = io::copy(&mut blob, &mut io::sink());

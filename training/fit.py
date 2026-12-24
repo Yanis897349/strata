@@ -1,12 +1,15 @@
 """Fit using development cases only. All artifacts are private to the run."""
 
+import math
 import platform
 import subprocess
 import sys
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from importlib.metadata import version
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -18,8 +21,9 @@ from torch import Tensor
 
 import artifact
 import data
-from contract import SPEC, Task
-from errors import PipelineError
+import preprocess
+from contract import IMAGE_RULES_FILE, SPEC, Task
+from errors import PipelineError, Reason
 from network import (
     OFFSET,
     Landmarks,
@@ -37,7 +41,10 @@ SOURCES = (
     "artifact.py",
     "contract.py",
     SPEC.name,
+    IMAGE_RULES_FILE,
     "data.py",
+    "preprocess.py",
+    "measurements.py",
     "network.py",
     "fit.py",
     "run.py",
@@ -57,26 +64,39 @@ class Config:
     weight_decay: float = 0.001
     threads: int = 4
 
+    def __post_init__(self) -> None:
+        if (
+            type(self.seed) is not int
+            or not -(2**63) <= self.seed < 2**64
+            or any(type(n) is not int or n < 1 for n in (self.epochs, self.batch, self.threads))
+            or any(
+                type(rate) not in (int, float) or not math.isfinite(rate)
+                for rate in (self.learning_rate, self.weight_decay)
+            )
+            or self.learning_rate <= 0
+            or self.weight_decay < 0
+        ):
+            raise PipelineError(Reason.TRAINING_CONFIG)
+
 
 def configure(config: Config) -> None:
-    if min(config.epochs, config.batch, config.threads) < 1:
-        raise PipelineError("Invalid training configuration")
     torch.set_num_threads(config.threads)
-    torch.use_deterministic_algorithms(True)
+    torch.use_deterministic_algorithms(mode=True)
     torch.manual_seed(config.seed)
 
 
 def development(root: Path, task: Task, rows: list[data.Sample]) -> Tensors:
-    rotation = task == "rotation"
+    if not rows:
+        raise PipelineError(Reason.EMPTY_PARTITION)
     with ZipFile(root / data.RELEASES[task].name) as archive:
         images, targets = [], []
         for sample in rows:
             if sample.task != task or sample.split not in ("train", "validation"):
-                raise PipelineError("Non-development partition")
-            pixels = data.decode(archive.read(sample.member), sample.split)
-            image = torch.from_numpy(data.normalize(pixels))[None, None]
-            images.append(field(image, rotation)[0])
-            if rotation:
+                raise PipelineError(Reason.NON_DEVELOPMENT_DATA)
+            pixels = preprocess.decode(archive.read(sample.member), sample.split)
+            image = torch.from_numpy(preprocess.normalize(pixels))[None, None]
+            images.append(field(image, task)[0])
+            if task == "rotation":
                 targets.append(torch.tensor(sample.landmarks) - OFFSET)
             else:
                 targets.append(mask_target(data.masks(archive, sample)))
@@ -108,7 +128,7 @@ def releases() -> dict[Task, dict[str, object]]:
 
 def environment() -> dict[str, str]:
     if sys.version_info[:2] != (3, 14):
-        raise PipelineError("Use Python 3.14")
+        raise PipelineError(Reason.PYTHON_VERSION)
     requirements = Path(__file__).with_name("requirements.txt").read_text().splitlines()
     for pin in requirements:
         name, required = pin.split("==")
@@ -118,12 +138,61 @@ def environment() -> dict[str, str]:
         if name == "torch":
             installed = installed.removesuffix("+cpu")
         if installed != required:
-            raise PipelineError("Dependency version mismatch")
+            raise PipelineError(Reason.DEPENDENCY_VERSION)
     return {
         "python": platform.python_version(),
         "torch": str(torch.__version__),
         "platform": platform.platform(),
     }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointProgress:
+    epoch: int
+    epochs: int
+    loss: float
+    validation: float
+    best: float
+    seconds: float
+
+
+def checked_history(
+    history: object, selected: object, epochs: int, reason: Reason
+) -> tuple[History, int]:
+    """Both resume and publication select the first minimum validation loss."""
+    if (
+        type(selected) is not int
+        or not isinstance(history, list)
+        or not 1 <= selected <= len(history) <= epochs
+        or any(
+            not isinstance(row, list)
+            or len(row) != 2
+            or any(type(value) is not float or not math.isfinite(value) for value in row)
+            for row in history
+        )
+        or selected != 1 + min(range(len(history)), key=lambda i: history[i][1])
+    ):
+        raise PipelineError(reason)
+    return history, selected
+
+
+def checked_weights(model: Masks | Landmarks, weights: object, reason: Reason) -> Weights:
+    """PyTorch accepts implicit dtype conversion when loading a state dictionary."""
+    expected = model.state_dict()
+    if not isinstance(weights, dict) or weights.keys() != expected.keys():
+        raise PipelineError(reason)
+    for key, template in expected.items():
+        value = weights[key]
+        if (
+            not isinstance(value, Tensor)
+            or value.shape != template.shape
+            or value.dtype != template.dtype
+            or value.device != template.device
+            or value.layout != template.layout
+            or not torch.isfinite(value).all()
+        ):
+            raise PipelineError(reason)
+    return weights
 
 
 def train(
@@ -133,6 +202,8 @@ def train(
     validation: Tensors,
     resume: Path,
     signature: str,
+    *,
+    on_checkpoint: Callable[[CheckpointProgress], None] | None = None,
 ) -> tuple[Weights, int, History]:
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
@@ -145,27 +216,40 @@ def train(
     checkpoint: Weights = {}
     selected = 0
     if resume.exists(follow_symlinks=False):
-        if not resume.is_file(follow_symlinks=False):
-            raise PipelineError("Invalid resume file")
-        state = torch.load(resume, map_location="cpu", weights_only=True)
-        if state["signature"] != signature:
-            raise PipelineError("Run configuration changed")
-        model.load_state_dict(state["model"])
+        state = torch.load(
+            BytesIO(artifact.read_file(resume)), map_location="cpu", weights_only=True
+        )
+        if not isinstance(state, dict):
+            raise PipelineError(Reason.INVALID_RESUME)
+        if state.get("signature") != signature:
+            raise PipelineError(Reason.CHANGED_CONFIG)
+        history, selected = checked_history(
+            state.get("history"), state.get("epoch"), config.epochs, Reason.INVALID_RESUME
+        )
+        saved_schedule = state.get("schedule")
+        if (
+            not isinstance(saved_schedule, dict)
+            or type(saved_schedule.get("last_epoch")) is not int
+            or saved_schedule["last_epoch"] != len(history)
+            or saved_schedule.get("T_max") != config.epochs
+            or not isinstance(state.get("optimizer"), dict)
+            or not isinstance(state.get("rng"), Tensor)
+        ):
+            raise PipelineError(Reason.INVALID_RESUME)
+        checkpoint = checked_weights(model, state.get("best"), Reason.INVALID_RESUME)
+        model.load_state_dict(checked_weights(model, state.get("model"), Reason.INVALID_RESUME))
         optimizer.load_state_dict(state["optimizer"])
-        schedule.load_state_dict(state["schedule"])
+        schedule.load_state_dict(saved_schedule)
         torch.set_rng_state(state["rng"])
-        history, checkpoint, selected = state["history"], state["best"], state["epoch"]
-        if not 1 <= selected <= len(history) <= config.epochs:
-            raise PipelineError("Invalid resume epoch")
         best = history[selected - 1][1]
     start = monotonic()
     for epoch in range(len(history), config.epochs):
         model.train()
         total = 0.0
         for idx in torch.split(torch.randperm(len(train_x)), config.batch):
-            x, y = augment(train_x[idx], train_y[idx], model.rotation)
+            x, y = augment(train_x[idx], train_y[idx], model.task)
             optimizer.zero_grad(set_to_none=True)
-            objective = loss(model(x), y, model.rotation)
+            objective = loss(model(x), y, model.task)
             torch.autograd.backward(objective)
             optimizer.step()
             total += objective.item() * len(idx)
@@ -175,12 +259,12 @@ def train(
             pred = torch.cat([model(x) for x in torch.split(valid_x, config.batch)])
             metric = (
                 (positions(pred) - valid_y).abs().mean()
-                if model.rotation
-                else loss(pred, valid_y, False)
+                if model.task == "rotation"
+                else loss(pred, valid_y, model.task)
             )
             value = metric.item()
         if not np.isfinite([total, value]).all():
-            raise PipelineError("Nonfinite training run")
+            raise PipelineError(Reason.NONFINITE_TRAINING)
         if value < best:
             checkpoint = deepcopy(model.state_dict())
             best = value
@@ -203,23 +287,37 @@ def train(
                     pending,
                 )
                 pending.replace(resume)
-            print(
-                f"Epoch {epoch + 1} of {config.epochs}  loss {total / len(train_x):.4f}"
-                f"  validation {value:.4f}  best {best:.4f}  {monotonic() - start:.1f}s",
-                flush=True,
-            )
+            if on_checkpoint is not None:
+                on_checkpoint(
+                    CheckpointProgress(
+                        epoch=epoch + 1,
+                        epochs=config.epochs,
+                        loss=history[-1][0],
+                        validation=value,
+                        best=best,
+                        seconds=monotonic() - start,
+                    )
+                )
     return checkpoint, selected, history
 
 
-def fit(root: Path, task: Task, config: Config = Config()) -> None:
+def fit(
+    root: Path,
+    task: Task,
+    config: Config = Config(),
+    *,
+    report: Callable[[data.Summary | CheckpointProgress], None] | None = None,
+) -> int:
+    """Publish the fit and return the selected epoch. Report only aggregate progress."""
     configure(config)
     destination = root / (task + ".pt")
     if destination.exists(follow_symlinks=False):
-        raise PipelineError("Checkpoint already exists")
+        raise PipelineError(Reason.CHECKPOINT_EXISTS)
     run_environment = environment()
-    rows = data.audit(root)[task]
+    rows = data.audit(root).cohorts[task]
     split = data.summary(rows)
-    print(task, split, flush=True)
+    if report is not None:
+        report(split)
     train_rows = [s for s in rows if s.split == "train"]
     valid_rows = [s for s in rows if s.split == "validation"]
     training = development(root, task, train_rows)
@@ -236,7 +334,9 @@ def fit(root: Path, task: Task, config: Config = Config()) -> None:
     }
     resume = destination.with_suffix(".resume.pt")
     signature = sha256(artifact.json_bytes(record)).hexdigest()
-    weights, epoch, history = train(model, config, training, validation, resume, signature)
+    weights, epoch, history = train(
+        model, config, training, validation, resume, signature, on_checkpoint=report
+    )
     with TemporaryDirectory(dir=root) as folder:
         # The basename is part of the serialized PyTorch archive.
         pending = Path(folder) / destination.with_suffix(".pending.pt").name
@@ -251,4 +351,4 @@ def fit(root: Path, task: Task, config: Config = Config()) -> None:
         destination.with_suffix(".json"), artifact.json_bytes(record), destination, payload
     )
     resume.unlink(missing_ok=True)
-    print(f"Selected epoch {epoch}", flush=True)
+    return epoch

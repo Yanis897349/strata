@@ -5,21 +5,39 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn
 
-from artifact import exclusive, install, private_directory
-from contract import CONTRACT, TASKS
-from errors import PipelineError
+from errors import PipelineError, Reason
+
+if TYPE_CHECKING:
+    from contract import Task
 
 
-def execute(args: argparse.Namespace) -> object:
+Operation = Literal[
+    "fetch", "audit", "fit", "freeze", "verify", "stress", "evaluate", "bench", "install"
+]
+
+
+class Arguments(argparse.Namespace):
+    root: Path
+    command: Operation
+    hint: str
+    task: Task  # Only populated for the fit subcommand.
+
+
+def execute(args: Arguments) -> object:
+    from artifact import exclusive, private_directory
+
     root = private_directory(args.root)
     with exclusive(root):
         return command(root, args)
 
 
-def command(root: Path, args: argparse.Namespace) -> object:
+def command(root: Path, args: Arguments) -> object:
     if args.command == "install":
+        from artifact import install
+        from contract import CONTRACT
+
         install(root / CONTRACT.filename, Path.home() / ".strata/models")
         return "Installed the pinned quality v1 model."
 
@@ -30,11 +48,29 @@ def command(root: Path, args: argparse.Namespace) -> object:
             dataset.fetch(root)
             print(f"Verified the {task} archive.", flush=True)
     elif args.command == "audit":
-        return {task: data.summary(rows) for task, rows in data.audit(root, report=True).items()}
+        audit = data.audit(root)
+        print(
+            f"Cross-collection matches: {audit.cross_matches}, including "
+            f"{audit.train_test_pairs} train/test pairs and "
+            f"{audit.excluded_pairs} provider-excluded pairs."
+        )
+        return {task: data.summary(rows) for task, rows in audit.cohorts.items()}
     elif args.command == "fit":
         import fit
 
-        fit.fit(root, args.task)
+        def report(update: data.Summary | fit.CheckpointProgress) -> None:
+            if isinstance(update, fit.CheckpointProgress):
+                print(
+                    f"Epoch {update.epoch} of {update.epochs}  loss {update.loss:.4f}"
+                    f"  validation {update.validation:.4f}  best {update.best:.4f}"
+                    f"  {update.seconds:.1f}s",
+                    flush=True,
+                )
+            else:
+                print(args.task, update, flush=True)
+
+        epoch = fit.fit(root, args.task, report=report)
+        print(f"Selected epoch {epoch}", flush=True)
     else:
         import release
 
@@ -53,22 +89,75 @@ class Parser(argparse.ArgumentParser):
         self.exit(2, "Invalid arguments. See --help for usage.\n")
 
 
-def main() -> int:
-    os.umask(0o077)
-    parser = Parser(description=__doc__)
+def arguments() -> Arguments:
+    from contract import TASKS
+
+    parser = Parser(prog="training/run.py", description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="private experiment directory")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("fetch", help="download and verify the two public archives")
-    commands.add_parser("audit", help="verify files and report isolated partitions")
-    train = commands.add_parser("fit", help="fit or resume one estimator on CPU")
+
+    def add(name: Operation, description: str, hint: str) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=description)
+        sub.set_defaults(hint=hint)
+        return sub
+
+    add(
+        "fetch",
+        "download and verify the two public archives",
+        "Check directory permissions, access to Zenodo and archive integrity.",
+    )
+    add(
+        "audit",
+        "verify files and report isolated partitions",
+        "Check the pinned archives and the split and pixel contracts.",
+    )
+    train = add(
+        "fit",
+        "fit or resume one estimator on CPU",
+        "Check the environment, archives, existing checkpoint and resume signature.",
+    )
     train.add_argument("task", choices=TASKS)
-    commands.add_parser("freeze", help="choose validation thresholds and export once")
-    commands.add_parser("verify", help="compare PyTorch and Rust on generated PNGs")
-    commands.add_parser("stress", help="probe the limits of the checks on non-radiograph patterns")
-    commands.add_parser("evaluate", help="run the frozen held-out evaluation once")
-    commands.add_parser("bench", help="benchmark the PyTorch reference on a generated image")
-    commands.add_parser("install", help="install the reviewed export for this user")
-    args = parser.parse_args()
+    add(
+        "freeze",
+        "choose validation thresholds and export once",
+        "Check the training records, environment and existing export.",
+    )
+    add(
+        "verify",
+        "compare PyTorch and Rust on generated PNGs",
+        "Check the frozen run, digest and release build of check_quality.",
+    )
+    add(
+        "stress",
+        "probe the limits of the checks on non-radiograph patterns",
+        "Check verification and the generated image contract.",
+    )
+    add(
+        "evaluate",
+        "run the frozen held-out evaluation once",
+        "Check verification, archives and existing evaluation record.",
+    )
+    add(
+        "bench",
+        "benchmark the PyTorch reference on a generated image",
+        "Check the frozen run and environment.",
+    )
+    add(
+        "install",
+        "install the reviewed export for this user",
+        "Check the pinned export and any existing installation.",
+    )
+    return parser.parse_args(namespace=Arguments())
+
+
+def main() -> int:
+    os.umask(0o077)
+    try:
+        args = arguments()
+    except PipelineError, OSError:
+        # Loading the contract can fail before there is a safe command name.
+        print(f"{Reason.INVALID_CONTRACT.value}.", file=sys.stderr)
+        return 1
     try:
         result = execute(args)
         if result is not None:
@@ -80,22 +169,12 @@ def main() -> int:
         print("Cancelled. Run the same fit command to resume a saved epoch.", file=sys.stderr)
         return 130
     except PipelineError as error:
-        print(f"{args.command} stopped. {error}.", file=sys.stderr)
+        print(f"{args.command} stopped. {error.reason.value}.", file=sys.stderr)
         return 1
-    except Exception as error:  # noqa: BLE001
-        # Third-party errors can contain archive member names, paths or data.
-        hint = {
-            "fetch": "Check directory permissions, access to Zenodo and archive integrity.",
-            "audit": "Check the pinned archives and the split and pixel contracts.",
-            "fit": "Check the environment, archives, existing checkpoint and resume signature.",
-            "freeze": "Check the training records, environment and existing export.",
-            "verify": "Check the frozen run, digest and release build of check_quality.",
-            "stress": "Check verification and the generated image contract.",
-            "evaluate": "Check verification, archives and existing evaluation record.",
-            "bench": "Check the frozen run and environment.",
-            "install": "Check the pinned export and any existing installation.",
-        }[args.command]
-        print(f"{args.command} failed ({type(error).__name__}). {hint}", file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        # Both third-party exception text and dynamically created class names
+        # can contain private data. Only the selected command is safe to echo.
+        print(f"{args.command} failed. {args.hint}", file=sys.stderr)
         return 1
 
 

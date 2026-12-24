@@ -1,34 +1,38 @@
 """Publish a frozen graph and verify its identity before any inference or timing."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, TypedDict
 
-import numpy as np
 import torch
 
 import artifact
 import data
 import evaluate
 import fit
-import metrics
+import measurements
+import preprocess
 import probe
-from contract import CONTRACT, TASKS, Task
-from errors import PipelineError
+from contract import CONTRACT, INPUT_SHAPE, OUTPUT_SHAPE, TASKS, Task, checked_digest, json_object
+from errors import PipelineError, Reason
 from network import Landmarks, Masks, Quality
 
 SOURCES = (*fit.SOURCES, "metrics.py", "evaluate.py", "probe.py", "release.py")
 
 
-class Frozen(TypedDict):
+class Reviewed(TypedDict):
     sha256: str
     thresholds: dict[Task, evaluate.Thresholds]
     checkpoints: list[str]
-    training_sha256: NotRequired[dict[Task, str]]
+
+
+class Frozen(Reviewed):
+    training_sha256: dict[Task, str]
     validation: dict[Task, evaluate.Report]
     code: dict[str, str]
     environment: dict[str, str]
@@ -42,6 +46,19 @@ def record_hashes(training: dict[Task, bytes]) -> dict[Task, str]:
     return {task: sha256(training[task]).hexdigest() for task in TASKS}
 
 
+def valid_split(split: object) -> bool:
+    if not isinstance(split, dict) or split.keys() != set(data.PARTITIONS):
+        return False
+    return all(
+        isinstance(row, dict)
+        and row.keys() == data.Counts.__required_keys__
+        and all(type(n) is int and n >= 0 for n in row.values())
+        and row["positive"] <= row["images"]
+        and row["clusters"] <= row["subjects"] <= row["images"]
+        for row in split.values()
+    )
+
+
 def check_training(
     training: dict[Task, bytes],
     environment: dict[str, str],
@@ -50,77 +67,111 @@ def check_training(
     cohorts: dict[Task, list[data.Sample]] | None = None,
 ) -> list[str]:
     config = fit.Config()
+    expected_settings = asdict(config)
     code = fit.provenance(fit.SOURCES)
     hashes = []
     for task in TASKS:
-        record = json.loads(training[task])
-        history = np.asarray(record["history"], dtype=np.float64)
+        record = json_object(training[task], Reason.TRAINING_RECORD)
+        history, _ = fit.checked_history(
+            record.get("history"),
+            record.get("selected_epoch"),
+            config.epochs,
+            Reason.TRAINING_RECORD,
+        )
+        split = record.get("split")
+        settings = record.get("config")
         if (
-            record["task"] != task
-            or record["releases"] != fit.releases()
-            or record["config"] != asdict(config)
-            or any(record[k] != v for k, v in environment.items())
-            or (not published and record["code"] != code)
-            or (cohorts is not None and record["split"] != data.summary(cohorts[task]))
-            or history.shape != (config.epochs, 2)
-            or not np.isfinite(history).all()
-            or record["selected_epoch"] != np.argmin(history[:, 1]) + 1
+            record.get("task") != task
+            or record.get("releases") != fit.releases()
+            or not isinstance(settings, dict)
+            or settings != expected_settings
+            or any(
+                type(settings[key]) is not type(value) for key, value in expected_settings.items()
+            )
+            or any(record.get(k) != v for k, v in environment.items())
+            or (not published and record.get("code") != code)
+            or not valid_split(split)
+            or (cohorts is not None and split != data.summary(cohorts[task]))
+            or len(history) != config.epochs
         ):
-            raise PipelineError("Wrong training record")
-        hashes.append(record["checkpoint_sha256"])
+            raise PipelineError(Reason.TRAINING_RECORD)
+        hashes.append(checked_digest(record.get("checkpoint_sha256"), Reason.TRAINING_RECORD))
     return hashes
 
 
 def load_model(root: Path, hashes: list[str], cutoff: float) -> Quality:
     net = Quality(Masks(), Landmarks(), cutoff)
-    for task, module, digest in zip(TASKS, (net.inspiration, net.rotation), hashes, strict=True):
+    modules = {module.task: module for module in (net.inspiration, net.rotation)}
+    for task, digest in zip(TASKS, hashes, strict=True):
+        module = modules[task]
         weights = artifact.read_file(root / f"{task}.pt")
         if sha256(weights).hexdigest() != digest:
-            raise PipelineError("Checkpoint changed")
-        module.load_state_dict(torch.load(BytesIO(weights), map_location="cpu", weights_only=True))
+            raise PipelineError(Reason.CHECKPOINT_CHANGED)
+        state = torch.load(BytesIO(weights), map_location="cpu", weights_only=True)
+        module.load_state_dict(fit.checked_weights(module, state, Reason.CHECKPOINT_CHANGED))
     return net.eval()
 
 
-def validation_digest(frozen: Frozen) -> str:
+def validation_digest(frozen: Mapping[str, object]) -> str:
     # Code and environment are checked separately from the scientific choices.
-    choices = {key: frozen[key] for key in ("checkpoints", "thresholds", "validation")}
+    choices = {key: frozen.get(key) for key in ("checkpoints", "thresholds", "validation")}
     return sha256(json.dumps(choices, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def reviewed_release(root: Path, *, require_current: bool = False) -> Frozen:
+def reviewed_release(root: Path, *, require_current: bool = False) -> Reviewed:
     blob = artifact.read_file(root / "frozen.json")
-    frozen: Frozen = json.loads(blob)
+    frozen = json_object(blob, Reason.FROZEN_RUN_CHANGED)
     training = records(root)
     rules = CONTRACT.verification
     # The original release predates this verifier. Only its exact three records
     # can be used for generated checks across revisions, never for a new test.
-    digest = sha256(b"".join(sha256(b).digest() for b in (blob, *training.values()))).hexdigest()
-    published = not require_current and digest == rules.published_records_sha256
+    identity = sha256(b"".join(sha256(b).digest() for b in (blob, *training.values()))).hexdigest()
+    published = identity == rules.published_records_sha256
+    if published and require_current:
+        raise PipelineError(Reason.ARCHIVED_EVALUATION)
     if not published and (
-        frozen["code"] != fit.provenance(SOURCES)
+        frozen.get("code") != fit.provenance(SOURCES)
         or frozen.get("training_sha256") != record_hashes(training)
     ):
-        raise PipelineError("Sources or training records changed after freeze")
+        raise PipelineError(Reason.SOURCES_CHANGED)
     environment = fit.environment()
+    checkpoints = check_training(training, environment, published=published)
+    thresholds = frozen.get("thresholds")
     if (
-        frozen["sha256"] != CONTRACT.sha256
+        frozen.get("sha256") != CONTRACT.sha256
         or validation_digest(frozen) != rules.validation_sha256
-        or frozen["environment"] != environment
-        or check_training(training, environment, published=published) != frozen["checkpoints"]
+        or frozen.get("environment") != environment
+        or frozen.get("checkpoints") != checkpoints
+        or not isinstance(thresholds, dict)
+        or thresholds.keys() != set(TASKS)
     ):
-        raise PipelineError("Run or artifact changed after freeze")
+        raise PipelineError(Reason.FROZEN_RUN_CHANGED)
+    reviewed: dict[Task, evaluate.Thresholds] = {}
+    for task in TASKS:
+        row = thresholds[task]
+        if (
+            not isinstance(row, dict)
+            or row.keys() != evaluate.Thresholds.__required_keys__
+            or any(type(value) is not float for value in row.values())
+            or not 0 < row["model"] < 1
+            or (task == "rotation" and row["model"] != CONTRACT.rotation_cutoff)
+        ):
+            raise PipelineError(Reason.FROZEN_RUN_CHANGED)
+        reviewed[task] = evaluate.Thresholds(
+            spatial=row["spatial"], border=row["border"], model=row["model"]
+        )
     artifact.reviewed_graph(root / CONTRACT.filename)
-    return frozen
+    return Reviewed(sha256=CONTRACT.sha256, checkpoints=checkpoints, thresholds=reviewed)
 
 
-def frozen_model(root: Path, frozen: Frozen) -> Quality:
+def frozen_model(root: Path, frozen: Reviewed) -> Quality:
     return load_model(root, frozen["checkpoints"], frozen["thresholds"]["inspiration"]["model"])
 
 
 def export(net: Quality) -> bytes:
     import onnx
 
-    example = torch.zeros(1, 1, data.SIDE, data.SIDE)
+    example = torch.zeros(INPUT_SHAPE)
     program = torch.onnx.export(
         net,
         (example,),
@@ -132,8 +183,17 @@ def export(net: Quality) -> bytes:
         verbose=False,
     )
     if program is None:
-        raise PipelineError("No ONNX export")
+        raise PipelineError(Reason.NO_EXPORT)
     graph = program.model_proto
+    # ONNX permits dynamic shapes and other precisions. The desktop accepts
+    # exactly one fixed-size FP32 image and one row of FP32 measurements.
+    for ports, name, shape in (
+        (graph.graph.input, "image", INPUT_SHAPE),
+        (graph.graph.output, "measurements", OUTPUT_SHAPE),
+    ):
+        expected = onnx.helper.make_tensor_type_proto(onnx.TensorProto.FLOAT, shape)
+        if len(ports) != 1 or ports[0].name != name or ports[0].type != expected:
+            raise PipelineError(Reason.GRAPH_INTERFACE)
     # Remove exporter stack traces, including machine-specific source paths.
     messages: list[
         onnx.ModelProto | onnx.GraphProto | onnx.NodeProto | onnx.TensorProto | onnx.ValueInfoProto
@@ -150,7 +210,7 @@ def export(net: Quality) -> bytes:
         node.ClearField("metadata_props")
         node.ClearField("doc_string")
     if any(t.external_data for t in graph.graph.initializer):
-        raise PipelineError("External data not supported")
+        raise PipelineError(Reason.EXTERNAL_DATA)
     onnx.checker.check_model(graph)
     return bytes(graph.SerializeToString(deterministic=True))
 
@@ -162,7 +222,7 @@ def freeze(root: Path) -> Frozen:
     fit.configure(fit.Config())
     environment = fit.environment()
     training = records(root)
-    cohorts = data.audit(root)
+    cohorts = data.audit(root).cohorts
     hashes = check_training(training, environment, cohorts=cohorts)
     net = load_model(root, hashes, 0.5)
     thresholds: dict[Task, evaluate.Thresholds] = {}
@@ -172,7 +232,7 @@ def freeze(root: Path) -> Frozen:
     net.cutoff.fill_(thresholds["inspiration"]["model"])
     graph = export(net)
     if not 0 < len(graph) <= CONTRACT.max_model_bytes:
-        raise PipelineError("Invalid graph size")
+        raise PipelineError(Reason.GRAPH_SIZE)
     frozen = Frozen(
         sha256=sha256(graph).hexdigest(),
         thresholds=thresholds,
@@ -204,7 +264,7 @@ def verify(
             return dict(probe.check(net, pipe, stress=True))
         result: dict[str, object] = {"sha256": frozen["sha256"], "parity": probe.check(net, pipe)}
         if test:
-            for task, rows in data.audit(root).items():
+            for task, rows in data.audit(root).cohorts.items():
                 held_out = evaluate.HeldOut(pipe, frozen["thresholds"][task])
                 result[task], _ = evaluate.report(root, task, rows, net, held_out)
     if test:
@@ -222,9 +282,9 @@ def benchmark(root: Path) -> dict[str, float]:
     net = frozen_model(root, frozen)
 
     def predict() -> None:
-        image = data.normalize(data.reduce_pixels(pixels))
-        output = net(torch.from_numpy(image)[None, None]).numpy()
-        metrics.signals(output)
+        image = preprocess.normalize(preprocess.reduce_pixels(pixels))
+        output = net.measure_one(torch.from_numpy(image)[None, None])
+        measurements.signals(output[None])
 
     predict()
     cold = (perf_counter() - start) * 1000

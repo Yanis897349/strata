@@ -5140,6 +5140,15 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "strata-core",
+ "tempfile",
+]
+
+[[package]]
+name = "strata-core"
+version = "0.1.0"
+dependencies = [
+ "image",
  "png",
  "rten",
  "serde",

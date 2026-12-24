@@ -112,9 +112,14 @@ another image clears it. Strata keeps results in memory only.
   usable window center and width.
 - **Grayscale PNG and 8-bit JPEG** without transparency, animation or a
   required EXIF rotation or flip. Supply one complete image without trailing
-  data. PNG keeps 16-bit samples and expands packed grayscale to 8 bits.
-  Strata respects PNG and JFIF pixel aspect ratios. It does not apply color
-  profiles or gamma correction.
+  data. EXIF orientation, if present, must be a single valid tag with
+  value 1. In a PNG, pixel density and EXIF must each appear at most once,
+  before the image data. Use PNG exports without XMP or text-encoded EXIF
+  profiles, which can specify a second orientation.
+  In a JPEG, JFIF must be the first segment if present. Supply at most
+  one EXIF block, before the first scan. PNG keeps 16-bit samples and expands
+  packed grayscale to 8 bits. Strata respects PNG and JFIF pixel aspect ratios.
+  It does not apply color profiles or gamma correction.
 - **Limits** are 64 MiB per file, 8,192 pixels per side and 16,777,216
   pixels total. Memory, graphics limits and [DICOM structure checks](architecture.md#ingestion)
   can further restrict input.

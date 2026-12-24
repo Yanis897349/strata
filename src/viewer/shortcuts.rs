@@ -1,8 +1,8 @@
 use gpui::{AnimationExt, Div, FontWeight, Role, div, prelude::*, px, rgb, text};
 
 use super::{
-    Command,
     controls::{Controls, SHORTCUTS_TITLE, Style, keycap, transition},
+    interaction::Command,
     ui::{BORDER, FG, MUTED, PANEL, row},
 };
 

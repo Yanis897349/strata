@@ -8,8 +8,8 @@ use std::{
 };
 
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-use strata::{
-    imaging::{self, MAX_FILE, MAX_PIXELS},
+use strata_core::{
+    imaging::{self, IMAGE_RULES},
     quality::{self, Network},
 };
 
@@ -53,20 +53,18 @@ fn compare() -> Result<(), &'static str> {
     }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    // Old probes reject this version marker as an oversized file. Check the
-    // compiled rules and viewer bounds before accepting any image bytes.
+    // Check both compiled rule sets before accepting any image bytes.
     let mut version = [0; 4];
     input
         .read_exact(&mut version)
         .map_err(|_| "Missing protocol version")?;
-    if &version != b"SQA1" {
+    if &version != b"SQA3" {
         return Err("Unsupported protocol version");
     }
     let model = load()?;
     output
         .write_all(&quality::contract_digest())
-        .and_then(|_| output.write_all(&MAX_FILE.to_le_bytes()))
-        .and_then(|_| output.write_all(&MAX_PIXELS.to_le_bytes()))
+        .and_then(|_| output.write_all(&imaging::rules_digest()))
         .and_then(|_| output.flush())
         .map_err(|_| "Closed pipe")?;
     loop {
@@ -78,7 +76,7 @@ fn compare() -> Result<(), &'static str> {
         if length == 0 {
             return Ok(());
         }
-        if u64::from(length) > MAX_FILE {
+        if u64::from(length) > IMAGE_RULES.max_bytes {
             return Err("Input exceeds viewer limits");
         }
         let mut bytes = vec![0; length as usize];
@@ -105,8 +103,7 @@ fn compare() -> Result<(), &'static str> {
     }
 }
 
-fn benchmark() -> Result<(), &'static str> {
-    let (w, h) = (2788, 2446);
+fn pattern(w: u32, h: u32) -> Result<imaging::Radiograph, &'static str> {
     let pixels = image::GrayImage::from_fn(w, h, |x, y| {
         image::Luma([((x / 11 + y / 7 + (x * y) % 29) % 256) as u8])
     });
@@ -114,7 +111,28 @@ fn benchmark() -> Result<(), &'static str> {
     PngEncoder::new(&mut file)
         .write_image(&pixels, w, h, ExtendedColorType::L8)
         .map_err(|_| "Fixture generation failed")?;
-    let image = imaging::decode(&file, &CANCEL).map_err(|_| "Fixture decode failed")?;
+    imaging::decode(&file, &CANCEL).map_err(|_| "Fixture decode failed")
+}
+
+#[test]
+fn odd_sized_pattern_matches_the_reference_tensor() {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        pattern_size: [u32; 2],
+        tensor_sha256: String,
+    }
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("../../training/quality-v1-cases.json"))
+            .expect("generated reference");
+    let [width, height] = fixture.pattern_size;
+    let image = pattern(width, height).expect("pattern");
+    let input = quality::prepare(&image, &CANCEL).expect("supported input");
+    let digest: String = input.digest().iter().map(|v| format!("{v:02x}")).collect();
+    assert_eq!(digest, fixture.tensor_sha256);
+}
+
+fn benchmark() -> Result<(), &'static str> {
+    let image = pattern(2788, 2446)?;
     let start = Instant::now();
     let model = load()?;
     let predict = || {
@@ -142,7 +160,8 @@ fn benchmark() -> Result<(), &'static str> {
 }
 
 fn main() -> ExitCode {
-    let result = match std::env::args().nth(1).as_deref() {
+    let command = std::env::args_os().nth(1);
+    let result = match command.as_ref().and_then(|arg| arg.to_str()) {
         Some("compare") => compare(),
         Some("bench") => benchmark(),
         _ => Err("Expected bench or compare"),

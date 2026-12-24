@@ -38,8 +38,12 @@ impl Contract {
     }
 }
 
-const SPEC: &str = include_str!("../training/quality-v1.json");
+const SPEC: &str = include_str!("../../training/quality-v1.json");
 
+#[expect(
+    clippy::expect_used,
+    reason = "The release contract is embedded and tested with the binary"
+)]
 pub static CONTRACT: LazyLock<Contract> =
     LazyLock::new(|| serde_json::from_str(SPEC).expect("invalid embedded quality contract"));
 
@@ -68,6 +72,9 @@ pub struct Measurement {
 }
 
 impl Measurement {
+    /// # Errors
+    /// Returns [`Error::Failed`] unless the index is in `[0, 1]` and its cutoff
+    /// is strictly between zero and one. Both must be finite.
     pub fn new(value: f32, cutoff: f32) -> Result<Self> {
         if !(0.0..=1.).contains(&value) || !(cutoff > 0. && cutoff < 1.) {
             return Err(Error::Failed);
@@ -103,6 +110,8 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// Check format and geometry only. Contrast requires [`prepare`], and the
+/// viewer still requires confirmation of the view before starting any work.
 pub fn supports(image: &Radiograph) -> bool {
     let (width, height) = image.dimensions();
     let [major, minor] = CONTRACT.max_aspect;
@@ -113,7 +122,8 @@ pub fn supports(image: &Radiograph) -> bool {
         }
     ) && image.row_aspect() == 1.
         && width.min(height) >= CONTRACT.side as u32
-        && minor * width.max(height) <= major * width.min(height)
+        && u64::from(minor) * u64::from(width.max(height))
+            <= u64::from(major) * u64::from(width.min(height))
 }
 
 /// Only preparation can create a model input. Never include its samples in Debug.
@@ -130,7 +140,11 @@ impl Input {
 }
 
 /// V1 input. Each non-overlapping box ends at floor((i + 1) * size / 512).
-/// Use integer sums and round ties up, exactly as in training/data.py.
+/// Use integer sums and round ties up, exactly as in training/preprocess.py.
+///
+/// # Errors
+/// Returns [`Error::Unsupported`] for an ineligible source, [`Error::LowContrast`]
+/// for insufficient variation after reduction, or [`Error::Cancelled`].
 pub fn prepare(image: &Radiograph, cancel: &AtomicBool) -> Result<Input> {
     check(cancel)?;
     if !supports(image) {
@@ -183,6 +197,10 @@ pub struct Network {
 }
 
 impl Network {
+    /// Load only the locally installed export pinned by [`CONTRACT`].
+    ///
+    /// # Errors
+    /// Reports a missing or incompatible model, read failure or cancellation.
     pub fn installed(cancel: &AtomicBool) -> Result<Self> {
         Self::load(&installed_path()?, cancel)
     }
@@ -237,6 +255,10 @@ impl Network {
 
     /// A graph call is indivisible. Discard a cancelled result even if the
     /// kernel completed successfully.
+    ///
+    /// # Errors
+    /// Rejects incompatible shapes, failed execution and invalid measurements.
+    /// Cancellation returns [`Error::Cancelled`] without any measurements.
     pub fn predict(&self, input: &Input, cancel: &AtomicBool) -> Result<Output> {
         check(cancel)?;
         let input = ValueView::from_shape(CONTRACT.shape(), &input.0).map_err(|_| Error::Failed)?;
@@ -312,6 +334,11 @@ impl Output {
     }
 }
 
+/// Run the confirmed check on a worker. Either estimate can be inconclusive.
+///
+/// # Errors
+/// Propagates errors from [`prepare`], [`Network::installed`] and
+/// [`Network::predict`]. Only a successful result can contain a measurement.
 pub fn assess(image: &Radiograph, cancel: &AtomicBool) -> Result<Assessment> {
     let input = prepare(image, cancel)?;
     let model = Network::installed(cancel)?;
@@ -319,158 +346,4 @@ pub fn assess(image: &Radiograph, cancel: &AtomicBool) -> Result<Assessment> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::imaging;
-    use png::{BitDepth, ColorType, Encoder};
-
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
-
-    fn generated(width: u32, height: u32, depth: BitDepth, bytes: &[u8]) -> Radiograph {
-        let mut file = Vec::new();
-        let mut encoder = Encoder::new(&mut file, width, height);
-        encoder.set_color(ColorType::Grayscale);
-        encoder.set_depth(depth);
-        encoder
-            .write_header()
-            .expect("header")
-            .write_image_data(bytes)
-            .expect("data");
-        imaging::decode(&file, &ACTIVE).expect("generated frame")
-    }
-
-    #[test]
-    fn uses_original_codes_and_rounds_odd_edge_boxes_half_up() {
-        let mut pixels = vec![0; 513 * 513];
-        pixels[..256 * 513].fill(255);
-        for i in [511 * 513 + 511, 512 * 513 + 511] {
-            pixels[i] = 1;
-        }
-        let source = generated(513, 513, BitDepth::Eight, &pixels);
-        let Input(reduced) = prepare(&source, &ACTIVE).expect("valid input");
-        let side = CONTRACT.side;
-        assert_eq!(reduced.len(), side * side);
-        assert_eq!(reduced[0], 1.);
-        assert_eq!(reduced[256 * side], 0.);
-        assert_eq!(reduced[side * side - 1], 1. / 255.);
-        assert_eq!(
-            prepare(&source, &AtomicBool::new(true)).err(),
-            Some(Error::Cancelled)
-        );
-    }
-
-    #[test]
-    fn rejects_display_only_formats_dimensions_and_low_contrast_before_loading() {
-        let packed = generated(512, 512, BitDepth::One, &vec![0xf0; 512 * 64]);
-        assert_eq!(packed.bits(), 8);
-        assert_eq!(assess(&packed, &ACTIVE), Err(Error::Unsupported));
-        let small = generated(511, 512, BitDepth::Eight, &vec![0; 511 * 512]);
-        assert!(!supports(&small));
-        let wide = generated(683, 512, BitDepth::Eight, &vec![0; 683 * 512]);
-        assert!(!supports(&wide));
-        let flat = generated(512, 512, BitDepth::Eight, &vec![125; 512 * 512]);
-        assert_eq!(assess(&flat, &ACTIVE), Err(Error::LowContrast));
-        let deep = generated(512, 512, BitDepth::Sixteen, &vec![0; 512 * 512 * 2]);
-        assert!(!supports(&deep));
-        assert!(!supports(
-            &Radiograph::test_pattern(&ACTIVE).expect("test pattern")
-        ));
-    }
-
-    #[test]
-    fn contrast_gate_uses_the_reduced_field_and_includes_eight_gray_levels() {
-        // Opposite stripes cancel inside each two-row box even though the
-        // stored samples span the full range.
-        let mut pixels = vec![0; 768 * 1024];
-        for pair in pixels.as_chunks_mut::<{ 768 * 2 }>().0 {
-            pair[..768].fill(255);
-        }
-        let image = generated(768, 1024, BitDepth::Eight, &pixels);
-        assert_eq!(prepare(&image, &ACTIVE).err(), Some(Error::LowContrast));
-
-        pixels[..768 * 512].fill(120);
-        pixels[768 * 512..].fill(136);
-        let image = generated(768, 1024, BitDepth::Eight, &pixels);
-        assert!(prepare(&image, &ACTIVE).is_ok());
-    }
-
-    #[test]
-    fn png_density_is_checked_before_rounding_for_display() {
-        let mut file = Vec::new();
-        let mut encoder = Encoder::new(&mut file, 512, 512);
-        encoder.set_color(ColorType::Grayscale);
-        encoder.set_depth(BitDepth::Eight);
-        encoder.set_pixel_dims(Some(png::PixelDimensions {
-            xppu: 100_000_001,
-            yppu: 100_000_000,
-            unit: png::Unit::Unspecified,
-        }));
-        encoder
-            .write_header()
-            .expect("header")
-            .write_image_data(&vec![0; 512 * 512])
-            .expect("pixels");
-        let image = imaging::decode(&file, &ACTIVE).expect("valid for display");
-        assert_eq!(prepare(&image, &ACTIVE).err(), Some(Error::Unsupported));
-    }
-
-    #[test]
-    fn loading_requires_a_regular_bounded_file_matching_the_reviewed_digest() {
-        let dir = tempfile::tempdir().expect("test folder");
-        let path = dir.path().join("fixture");
-        let error = || Network::load(&path, &ACTIVE).err();
-        assert_eq!(
-            Network::load(Path::new("relative.onnx"), &ACTIVE).err(),
-            Some(Error::Incompatible)
-        );
-        assert_eq!(error(), Some(Error::Missing));
-        assert_eq!(
-            Network::load(dir.path(), &ACTIVE).err(),
-            Some(Error::Missing)
-        );
-        fs::write(&path, b"unknown model").expect("fixture");
-        assert_eq!(error(), Some(Error::Incompatible));
-        assert_eq!(
-            Network::load(&path, &AtomicBool::new(true)).err(),
-            Some(Error::Cancelled)
-        );
-        #[cfg(unix)]
-        {
-            let alias = dir.path().join("alias");
-            std::os::unix::fs::symlink(&path, &alias).expect("symlink");
-            assert_eq!(Network::load(&alias, &ACTIVE).err(), Some(Error::Missing));
-        }
-        File::create(&path)
-            .expect("sparse")
-            .set_len(CONTRACT.max_model_bytes + 1)
-            .expect("length");
-        assert_eq!(error(), Some(Error::Incompatible));
-        assert_eq!(CONTRACT.sha256.len(), 64);
-        assert!(CONTRACT.sha256.bytes().all(|v| v.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn each_measurement_can_abstain_and_cutoffs_are_inclusive() {
-        for (values, inspiration, rotation) in [
-            ([0.5, 0.06, 0.001, 0.2, 0.04, 0.5], Some(true), Some(true)),
-            ([0.4, 0.65, 0.12, 0.19, 0.32, 0.5], Some(false), Some(false)),
-            ([0.4, 0.65, 0.12, 0.2, -0.02, 0.5], Some(false), None),
-            ([0.4, 0.01, 0.12, 0.2, 0.1, 0.5], None, Some(true)),
-            ([0.6, 0.3, 0.0, 0.2, 0.33, 0.5], None, None),
-        ] {
-            let assessment = Output::new(values).expect("valid output").assessment();
-            assert_eq!(
-                assessment.inspiration.map(Measurement::flagged),
-                inspiration
-            );
-            assert_eq!(assessment.rotation.map(Measurement::flagged), rotation);
-        }
-        for i in 0..6 {
-            for invalid in [f32::NAN, f32::NEG_INFINITY, 1.01] {
-                let mut values = [0.25; 6];
-                values[i] = invalid;
-                assert_eq!(Output::new(values).err(), Some(Error::Failed));
-            }
-        }
-    }
-}
+mod tests;

@@ -6,7 +6,9 @@ from numpy.typing import NDArray
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from contract import CONTRACT, Task
+import measurements
+from contract import CONTRACT, INPUT_SHAPE, OUTPUT_SHAPE, Task
+from errors import PipelineError, Reason
 
 FIELD = CONTRACT.side // 2
 OFFSET = (CONTRACT.side - FIELD) // 2
@@ -32,7 +34,7 @@ def block(size: int, channels: int, stride: int | tuple[int, int] = 1) -> nn.Seq
 class Masks(nn.Module):
     """Full-field lung and ninth posterior rib logits."""
 
-    rotation = False
+    task: Task = "inspiration"
 
     def __init__(self) -> None:
         super().__init__()
@@ -60,7 +62,7 @@ class Masks(nn.Module):
 class Landmarks(nn.Module):
     """Predict three horizontal coordinate distributions without requiring vertical labels."""
 
-    rotation = True
+    task: Task = "rotation"
 
     def __init__(self) -> None:
         super().__init__()
@@ -94,13 +96,21 @@ class Landmarks(nn.Module):
 
 
 def estimator(task: Task) -> Masks | Landmarks:
-    return Masks() if task == "inspiration" else Landmarks()
+    match task:
+        case "inspiration":
+            return Masks()
+        case "rotation":
+            return Landmarks()
 
 
-def field(image: Tensor, rotation: bool) -> Tensor:
+def field(image: Tensor, task: Task) -> Tensor:
     # Both tasks see the same 512-square raster. Only the upper central
     # quarter is needed for the clavicles and spine.
-    x = image[:, :, :FIELD, OFFSET : OFFSET + FIELD] if rotation else F.avg_pool2d(image, 2)
+    match task:
+        case "inspiration":
+            x = F.avg_pool2d(image, 2)
+        case "rotation":
+            x = image[:, :, :FIELD, OFFSET : OFFSET + FIELD]
 
     # Two 256-element reductions keep FP32 roundoff small across backends.
     # A flat 65,536-element reduction produced different landmark positions.
@@ -111,7 +121,7 @@ def field(image: Tensor, rotation: bool) -> Tensor:
     return centered / (mean(centered.square()) + 1e-4).sqrt()
 
 
-def augment(image: Tensor, target: Tensor, rotation: bool) -> tuple[Tensor, Tensor]:
+def augment(image: Tensor, target: Tensor, task: Task) -> tuple[Tensor, Tensor]:
     """Joint affine transform. Flip both landmarks and their semantic order."""
     batch = len(image)
     flip = torch.rand(batch) < 0.5
@@ -129,7 +139,7 @@ def augment(image: Tensor, target: Tensor, rotation: bool) -> tuple[Tensor, Tens
     image = warp(image)
     gain = 0.8 + torch.rand(batch, 1, 1, 1) * 0.4
     image = gain * image + torch.randn_like(image) * 0.03
-    if rotation:
+    if task == "rotation":
         # X values in the original crop are pixel indices, not edge positions.
         half = FIELD // 2
         x = (target + 0.5 - half - shift[:, :1] * half) / theta[:, :1, 0] + (half - 0.5)
@@ -153,8 +163,8 @@ def displacement(coords: Tensor) -> Tensor:
     return ((right - center).abs() - (left - center).abs()) * 0.5
 
 
-def loss(logits: Tensor, target: Tensor, rotation: bool) -> Tensor:
-    if rotation:
+def loss(logits: Tensor, target: Tensor, task: Task) -> Tensor:
+    if task == "rotation":
         axis = bin_centers(logits)
         distribution = (-0.5 * ((axis - target.unsqueeze(-1)) / 3).square()).softmax(-1)
         heat = -(distribution * logits.log_softmax(-1)).sum(-1).mean()
@@ -197,9 +207,31 @@ class Quality(nn.Module):
         self.rotation = rotation
         self.register_buffer("cutoff", torch.tensor([[cutoff]], dtype=torch.float32))
 
+    @torch.no_grad()
+    def measure_one(self, image: Tensor) -> measurements.Values:
+        """Run CPU inference and validate the full batch before selecting its only row."""
+        if self.training:
+            raise PipelineError(Reason.TRAINING_MODE)
+        if image.shape != INPUT_SHAPE or image.dtype != torch.float32 or image.device.type != "cpu":
+            raise PipelineError(Reason.INVALID_MODEL_INPUT)
+        low, high = torch.aminmax(image)
+        if not (low >= 0 and high <= 1):
+            raise PipelineError(Reason.INVALID_MODEL_INPUT)
+        output: Tensor = self(image)
+        if (
+            output.shape != OUTPUT_SHAPE
+            or output.dtype != torch.float32
+            or output.device.type != "cpu"
+        ):
+            raise PipelineError(Reason.INVALID_MEASUREMENTS)
+        batch: measurements.Values = output.numpy()
+        measurements.interpret(batch)
+        row: measurements.Values = batch[0]
+        return row
+
     def forward(self, image: Tensor) -> Tensor:
-        masks = self.inspiration(field(image, False))
-        landmarks = self.rotation(field(image, True))
+        masks = self.inspiration(field(image, "inspiration"))
+        landmarks = self.rotation(field(image, "rotation"))
         return torch.cat(
             (
                 inspiration_values(masks),

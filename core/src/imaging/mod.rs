@@ -10,14 +10,40 @@ use std::{
     fs::{self, File},
     io::Read,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use image::RgbaImage;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-pub const MAX_FILE: u64 = 64 * 1024 * 1024;
-pub const MAX_SIDE: u32 = 8192;
-pub const MAX_PIXELS: u32 = 4096 * 4096;
+/// File bounds and unsupported metadata shared with the Python pipeline.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageRules {
+    pub max_bytes: u64,
+    pub max_side: u32,
+    pub max_pixels: u32,
+    unsupported_png_profiles: Vec<String>,
+}
+
+const SPEC: &str = include_str!("../../image-rules.json");
+
+#[expect(
+    clippy::expect_used,
+    reason = "The image rules are embedded and tested with the binary"
+)]
+pub static IMAGE_RULES: LazyLock<ImageRules> =
+    LazyLock::new(|| serde_json::from_str(SPEC).expect("invalid image rules"));
+
+/// Identify all embedded input rules before accepting bytes from the parity client.
+pub fn rules_digest() -> [u8; 32] {
+    Sha256::digest(SPEC.as_bytes()).into()
+}
+
 const BLOCK: usize = 64 * 1024;
 pub const BINS: usize = 96;
 
@@ -57,7 +83,9 @@ impl Dimensions {
         if width == 0 || height == 0 {
             return Err(Error::Invalid);
         }
-        if width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS {
+        if width.max(height) > IMAGE_RULES.max_side
+            || u64::from(width) * u64::from(height) > u64::from(IMAGE_RULES.max_pixels)
+        {
             return Err(Error::TooLarge);
         }
         Ok(Self { width, height })
@@ -77,6 +105,11 @@ fn row_aspect(vertical: f64, horizontal: f64) -> Result<f64> {
     Ok(ratio)
 }
 
+/// Read one selected file on a worker. Check for cancellation between blocks.
+///
+/// # Errors
+/// Returns [`Error::Read`] for non-regular files, I/O failures or a changed
+/// length, [`Error::TooLarge`] above the byte limit, or a [`decode`] error.
 pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Radiograph> {
     check_cancel(cancel)?;
     // Reject directories and special files (including FIFOs) before opening.
@@ -88,7 +121,7 @@ pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Radiograph> {
     if !meta.is_file() {
         return Err(Error::Read);
     }
-    if meta.len() > MAX_FILE {
+    if meta.len() > IMAGE_RULES.max_bytes {
         return Err(Error::TooLarge);
     }
     let mut bytes = vec![0; meta.len() as usize];
@@ -103,9 +136,13 @@ pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Radiograph> {
 }
 
 /// Decode one complete in-memory file with the same limits as the file picker.
+///
+/// # Errors
+/// Rejects oversized, unsupported or malformed images and images with no
+/// displayable samples. Cancellation returns [`Error::Cancelled`].
 pub fn decode(bytes: &[u8], cancel: &AtomicBool) -> Result<Radiograph> {
     check_cancel(cancel)?;
-    if bytes.len() as u64 > MAX_FILE {
+    if bytes.len() as u64 > IMAGE_RULES.max_bytes {
         return Err(Error::TooLarge);
     }
     // A Part 10 preamble may also be valid in another format.
@@ -192,6 +229,8 @@ impl Encoding {
     }
 }
 
+/// Immutable stored samples and their display transforms. Keep samples out
+/// of debug output, including on failure.
 pub struct Radiograph {
     source: Source,
     size: Dimensions,
@@ -300,11 +339,19 @@ impl Radiograph {
         self.encoding.mono1
     }
 
+    /// Generate a 12-bit display target without reading a file.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] if interrupted during generation or analysis.
     pub fn test_pattern(cancel: &AtomicBool) -> Result<Self> {
         pattern::generate(cancel)
     }
 
     /// BGRA8 for the desktop. For grayscale, RGBA and BGRA bytes coincide.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cancelled`] on interruption or [`Error::Invalid`] if
+    /// the output buffer cannot represent the source dimensions.
     pub fn render(&self, display: Display, cancel: &AtomicBool) -> Result<RgbaImage> {
         check_cancel(cancel)?;
         let invert = self.encoding.mono1 ^ display.inverted;

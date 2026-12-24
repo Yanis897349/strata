@@ -7,8 +7,8 @@ use gpui::{
 };
 
 use super::{
-    Command,
     controls::{Controls, Style, separator},
+    interaction::Command,
     ui::{self, Layout, row},
 };
 

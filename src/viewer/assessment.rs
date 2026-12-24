@@ -2,12 +2,13 @@
 use std::sync::Arc;
 
 use gpui::{Context, Div, Role, SharedString, div, prelude::*, px, rgb, text};
-use strata::quality::{self, Assessment, CONTRACT, Error, Measurement};
+use strata_core::quality::{self, Assessment, CONTRACT, Error, Measurement};
 
 use super::{
-    Command, Radiograph, Screen, Study, Viewer,
+    Radiograph, Screen, Study, Viewer,
     controls::{Controls, Style, tooltip},
     inspector::{ROW_HEIGHT, detail, heading},
+    interaction::Command,
     ui::{BORDER, MUTED, row},
 };
 
@@ -49,7 +50,7 @@ impl State {
             Self::Finished(Err(
                 Error::Missing | Error::Incompatible | Error::Failed | Error::Cancelled,
             )) => Some(Command::RetryQuality),
-            _ => None,
+            Self::Finished(Ok(_) | Err(Error::Unsupported | Error::LowContrast)) => None,
         }
     }
 }
@@ -107,7 +108,9 @@ impl Viewer {
         });
         cx.spawn(async move |this, cx| {
             let (source, result) = worker.await;
-            let _ = this.update(cx, |viewer, cx| viewer.finish_analysis(&source, result, cx));
+            if let Some(viewer) = this.upgrade() {
+                viewer.update(cx, |viewer, cx| viewer.finish_analysis(&source, result, cx));
+            }
         })
         .detach();
     }

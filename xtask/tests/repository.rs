@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::{env, fs, path::Path, process::Command};
 
 use tempfile::TempDir;

@@ -31,7 +31,7 @@ impl Camera {
         Bounds::centered_at(view.bounds.center() + pan, size)
     }
 
-    pub fn paint_bounds(self, view: Viewport) -> Bounds<Pixels> {
+    pub(super) fn paint_bounds(self, view: Viewport) -> Bounds<Pixels> {
         let mut bounds = self.project(view);
         // GPUI rounds each edge half toward zero. A cropped image straddling
         // zero can lose a column at 100% if both edges fall on half pixels.
@@ -43,7 +43,7 @@ impl Camera {
         bounds
     }
 
-    pub fn pan(&mut self, delta: Point<Pixels>, view: Viewport) {
+    pub(super) fn pan(&mut self, delta: Point<Pixels>, view: Viewport) {
         let fit = view.fit();
         if !fit.is_finite() || fit <= 0. || delta == Point::default() {
             return;
@@ -54,7 +54,7 @@ impl Camera {
         self.pan = self.project(view).center() - view.bounds.center();
     }
 
-    pub fn zoom_at(&mut self, factor: f32, anchor: Point<Pixels>, view: Viewport) {
+    pub(super) fn zoom_at(&mut self, factor: f32, anchor: Point<Pixels>, view: Viewport) {
         let fit = view.fit();
         if !factor.is_finite() || factor <= 0. || !fit.is_finite() || fit <= 0. {
             return;
@@ -74,7 +74,7 @@ impl Camera {
         self.pan = self.project(view).center() - view.bounds.center();
     }
 
-    pub fn actual_pixels(&mut self) {
+    pub(super) fn actual_pixels(&mut self) {
         self.zoom = Some(1.);
         self.pan = point(px(0.), px(0.));
     }

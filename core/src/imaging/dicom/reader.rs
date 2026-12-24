@@ -16,13 +16,13 @@ use crate::imaging::{Error, Result, check_cancel};
 pub(super) struct Fields<'a>(Vec<(Tag, Vr, &'a [u8])>);
 
 impl<'a> Fields<'a> {
-    pub fn get(&self, tag: Tag) -> Option<(Vr, &'a [u8])> {
+    pub(super) fn get(&self, tag: Tag) -> Option<(Vr, &'a [u8])> {
         let index = self.0.binary_search_by_key(&tag, |field| field.0).ok()?;
         let (_, vr, bytes) = self.0[index];
         Some((vr, bytes))
     }
 
-    pub fn text(&self, tag: Tag) -> Result<Option<&'a str>> {
+    pub(super) fn text(&self, tag: Tag) -> Result<Option<&'a str>> {
         let Some((vr, bytes)) = self.get(tag) else {
             return Ok(None);
         };
@@ -37,13 +37,13 @@ impl<'a> Fields<'a> {
         }))
     }
 
-    pub fn uid(&self, tag: Tag) -> Result<&'a str> {
+    pub(super) fn uid(&self, tag: Tag) -> Result<&'a str> {
         self.text(tag)?
             .filter(|uid| is_valid_uid(uid))
             .ok_or(Error::Invalid)
     }
 
-    pub fn us(&self, tag: Tag) -> Result<u16> {
+    pub(super) fn us(&self, tag: Tag) -> Result<u16> {
         let Some((Vr::Us, [a, b])) = self.get(tag) else {
             return Err(Error::Invalid);
         };
