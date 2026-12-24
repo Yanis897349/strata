@@ -24,7 +24,7 @@ struct Link {
     line: usize,
 }
 
-pub fn check(files: &BTreeSet<PathBuf>) -> Result<()> {
+pub(super) fn check(files: &BTreeSet<PathBuf>) -> Result<()> {
     for entry in [README, "AGENTS.md"] {
         if !files.contains(Path::new(entry)) {
             return Err(format!("Missing {entry}").into());

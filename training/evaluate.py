@@ -10,10 +10,12 @@ import torch
 from numpy.typing import NDArray
 
 import data
+import measurements
 import metrics
+import preprocess
 import probe
-from contract import CONTRACT, Task
-from errors import PipelineError
+from contract import CONTRACT, Split, Task
+from errors import PipelineError, Reason
 from network import OFFSET, Quality, field, mask_target, positions
 
 REPEATS = 10_000
@@ -34,7 +36,7 @@ class HeldOut:
 
 
 class Report(TypedDict):
-    split: dict[str, int]
+    split: data.Counts
     failures: int
     spatial: metrics.Estimate
     border: metrics.Estimate
@@ -46,9 +48,11 @@ class Report(TypedDict):
     by_sex: NotRequired[dict[str, metrics.Estimate]]
 
 
-def baselines(root: Path, task: Task, train: list[data.Sample], images: data.Pixels) -> Controls:
+def baselines(
+    root: Path, task: Task, train: list[data.Sample], images: preprocess.Pixels
+) -> Controls:
     with ZipFile(root / data.RELEASES[task].name) as archive:
-        inputs = np.stack([data.decode(archive.read(s.member), s.split) for s in train])
+        inputs = np.stack([preprocess.decode(archive.read(s.member), s.split) for s in train])
     labels = np.array([s.positive for s in train])
     return {
         "spatial": metrics.ridge(inputs, labels, images, border=False),
@@ -64,8 +68,11 @@ def reader_agreement(
     decisions: metrics.Decisions,
 ) -> dict[str, int]:
     """Secondary agreement only. Keep ties and model abstentions separate."""
-    if any(s.split != "test" for s in selected):
-        raise PipelineError("Reader results are reserved for the frozen test")
+    if any(s.split != "test" or s.task != task for s in selected):
+        raise PipelineError(Reason.READERS_OUTSIDE_TEST)
+    if len(selected) != len(labels):
+        raise PipelineError(Reason.UNMATCHED_READERS)
+    metrics.check_decisions(labels, decisions)
     if task == "rotation":
         path, key, count = "Dataset/human/visual_raters.csv", "Image", 20
         flag = {"Normal": 0, "Left rotate": 1, "Right rotate": 1}
@@ -76,11 +83,11 @@ def reader_agreement(
     for row in data.records(archive, path):
         name = row.pop(key)
         if len(row) != count or name in votes:
-            raise PipelineError("Incomplete reader panel")
+            raise PipelineError(Reason.INCOMPLETE_READERS)
         votes[name] = sum(flag[value] for value in row.values())
     keys = [PurePosixPath(s.member).name for s in selected]
     if set(keys) != votes.keys() or len(keys) != len(votes):
-        raise PipelineError("Unmatched reader panel")
+        raise PipelineError(Reason.UNMATCHED_READERS)
     yes = np.array([votes[name] for name in keys])
     majority = 2 * yes > count
     resolved = 2 * yes != count
@@ -101,10 +108,10 @@ def localization(
 ) -> dict[str, float]:
     """Audit the reference model's anatomical intermediates against manual annotations."""
     if sample.task == "rotation":
-        points = positions(net.rotation(field(image, True)))[0] + OFFSET
+        points = positions(net.rotation(field(image, "rotation")))[0] + OFFSET
         target = torch.tensor(sample.landmarks)
         return {"horizontal_mae_px": float((points - target).abs().mean())}
-    predicted = net.inspiration(field(image, False))[0].sigmoid()
+    predicted = net.inspiration(field(image, "inspiration"))[0].sigmoid()
     target = mask_target(data.masks(archive, sample))
     dice = 2 * (predicted * target).sum((1, 2)) / (predicted + target).sum((1, 2))
     return {"lung_soft_dice": float(dice[0]), "rib_soft_dice": float(dice[1])}
@@ -121,48 +128,49 @@ def report(
     net: Quality,
     test: HeldOut | None = None,
 ) -> tuple[Report, Thresholds]:
-    split: data.Split = "test" if test else "validation"
+    split: Split = "test" if test else "validation"
     selected = [s for s in rows if s.split == split]
     train = [s for s in rows if s.split == "train"]
     if any(s.task != task or s.positive is None for s in (*selected, *train)):
-        raise PipelineError("Invalid reference cohort")
+        raise PipelineError(Reason.INVALID_COHORT)
     if not selected or not train:
-        raise PipelineError("Empty partition")
+        raise PipelineError(Reason.EMPTY_PARTITION)
     labels = np.array([s.positive for s in selected])
     clusters = np.array([s.cluster for s in selected])
     images, results, reference, errors, anatomy = [], [], [], [], []
     with ZipFile(root / data.RELEASES[task].name) as archive:
         for sample in selected:
             blob = archive.read(sample.member)
-            pixels = data.decode(blob, split)
+            pixels = preprocess.decode(blob, split)
             images.append(pixels)
-            image = data.normalize(pixels)
+            image = preprocess.normalize(pixels)
             tensor = torch.from_numpy(image)[None, None]
-            output = net(tensor)[0].numpy()
+            output = net.measure_one(tensor)
             if test:
                 anatomy.append(localization(net, tensor, archive, sample))
                 reference.append(output)
                 output, error = probe.compare(test.pipe, blob, image, output)
                 errors.append(error)
             results.append(output)
-    values = np.stack(results)
-    scores, decisions = metrics.predictions(task, values)
+    prediction = measurements.interpret(np.stack(results))[task]
     controls = baselines(root, task, train, np.stack(images))
     if test:
         thresholds = test.thresholds
     else:
         model_cutoff = CONTRACT.rotation_cutoff
         if task == "inspiration":
-            valid = decisions >= 0
-            model_cutoff = float(np.float32(metrics.cutoff(labels[valid], scores[valid])))
-            values[:, 5] = model_cutoff
-            scores, decisions = metrics.predictions(task, values)
+            valid = prediction.eligible
+            model_cutoff = metrics.cutoff(labels[valid], prediction.scores[valid])
+            if not 0 < model_cutoff < 1:
+                raise PipelineError(Reason.NO_THRESHOLD)
+            prediction = prediction._replace(cutoff=model_cutoff)
         thresholds = Thresholds(
             spatial=metrics.cutoff(labels, controls["spatial"]),
             border=metrics.cutoff(labels, controls["border"]),
             model=model_cutoff,
         )
     repeats = REPEATS if test else 0
+    decisions = prediction.decisions()
     spatial = (controls["spatial"] >= thresholds["spatial"]).astype(np.int8)
     border = (controls["border"] >= thresholds["border"]).astype(np.int8)
     # A decode, graph or parity failure aborts the run before publication.
@@ -171,13 +179,13 @@ def report(
         failures=len(selected) - len(results),
         spatial=metrics.estimates(labels, controls["spatial"], spatial, clusters, repeats),
         border=metrics.estimates(labels, controls["border"], border, clusters, repeats),
-        model=metrics.estimates(labels, scores, decisions, clusters, repeats, spatial),
+        model=metrics.estimates(labels, prediction.scores, decisions, clusters, repeats, spatial),
     )
     if test:
-        reference_scores, reference_decisions = metrics.predictions(task, np.stack(reference))
+        reference_prediction = measurements.interpret(np.stack(reference))[task]
         summary["pytorch_anatomy"] = metrics.means(anatomy, clusters, repeats)
         summary["pytorch"] = metrics.estimates(
-            labels, reference_scores, reference_decisions, clusters
+            labels, reference_prediction.scores, reference_prediction.decisions(), clusters
         )
         summary["max_abs_error"] = max(errors)
         with ZipFile(root / data.RELEASES[task].name) as archive:

@@ -21,15 +21,22 @@ overrides the project file. With [mise](https://mise.jdx.dev/lang/rust.html#vers
 use `MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=rust mise exec -- cargo verify`
 to read the same file. Keep dependency updates focused and commit `Cargo.lock`.
 
+## Writing code
+
+Use the [coding guide](docs/coding.md) to choose where behavior belongs,
+how to represent failures and which tests to write. It covers Rust, GPUI,
+Python and changes that cross the model boundary.
+
 ## Verification
 
 | Change | Check |
 | --- | --- |
 | Prose only | `cargo verify --repo` checks repository files, links to local files and Markdown headings, and whether readers can reach the guides. |
-| Rust or build configuration | Run `cargo verify`. It adds formatting, Clippy, workspace tests and a build without test features. |
+| Code or build configuration | Run `cargo verify`. It adds formatting, Clippy, core API documentation, workspace tests and a desktop build without test features. |
+| Imaging or inference | Iterate with `cargo test --locked -p strata-core` to test the library and parity probe independently of GPUI. |
 | Window or input | Iterate with `cargo test --locked -p strata`. Launch the binary with networking blocked, resize the window and close it via the native controls and keyboard. |
 | Dependencies | Review `cargo tree --locked --workspace -e normal` and run `cargo deny --workspace --locked check advisories sources` with the [CI version](.github/workflows/ci.yml) of cargo-deny. |
-| Model or preprocessing | Run the [pipeline checks](docs/models.md#check-the-pipeline) on generated inputs. Follow the [evaluation protocol](docs/models.md#bring-a-model-to-the-desktop) for an export change. Include the baseline, changed variable, hardware and limits of the comparison. |
+| Python, shared core or model contract | Run [`sh training/check.sh`](docs/models.md#check-the-pipeline) on generated inputs. Follow the [evaluation protocol](docs/models.md#bring-a-model-to-the-desktop) for an export change. Include the baseline, changed variable, hardware and limits of the comparison. |
 
 After a successful build, `cargo run --frozen` uses Cargo's local cache. This
 only restricts Cargo. Check the executable separately to verify offline behavior.
@@ -46,11 +53,11 @@ Use only generated files for picker and drop checks. On Wayland, check the
 title bar, move and resize gestures with a compositor that expects the app
 to draw the window controls.
 
-CI uses generated inputs only and never needs the research environment or
-installed weights. Run the Python suite separately. CI runs the repository
-checks on Markdown-only pull requests. Other changes
-also run the dependency checks, full suite and a no-display startup test on
-Ubuntu. Review the [dependency exceptions](deny.toml) when updating GPUI.
+CI uses generated inputs only. Markdown-only pull requests run the repository
+checks. Other changes also run the Rust and dependency checks and a no-display
+startup test on Ubuntu. Changes under `training/` or `core/`, to the root Cargo
+manifest or lockfile, or to the CI workflow also run the Python checks.
+Pushes to `main` run all checks. Review the [dependency exceptions](deny.toml) when updating GPUI.
 Check native behavior on affected systems and name any platform you couldn't exercise.
 
 Before committing, review staged files privately and run `cargo verify --repo`.
@@ -64,7 +71,8 @@ or check earlier commits. CI runs after upload.
 ## Documentation
 
 Keep the [README](README.md) focused on purpose, status and the first run.
-Use this guide for procedures, the [viewer guide](docs/viewer.md) for controls
+Use this guide for procedures, [coding](docs/coding.md) for implementation
+and review decisions, the [viewer guide](docs/viewer.md) for controls
 and supported inputs, [architecture](docs/architecture.md) for design
 constraints, [model development](docs/models.md) for experiments,
 the [model card](docs/quality-v1.md) for measured evidence and

@@ -25,13 +25,16 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
-      - name: Identify Markdown-only pull requests
+      - name: Select checks for pull requests
         if: github.event_name == 'pull_request'
         id: scope
         run: |
           # The first parent of the PR merge commit is the base branch.
           if git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)**/*.md'; then
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          elif ! git diff --quiet --no-renames HEAD^1 HEAD -- \
+              training core Cargo.toml Cargo.lock .github/workflows/ci.yml; then
+            echo "training=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Set up the pinned toolchain
@@ -55,6 +58,17 @@ jobs:
       - name: Check dependencies
         if: *full
         run: cargo deny --workspace --locked check advisories sources
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: &training github.event_name == 'push' || steps.scope.outputs.training == 'true'
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+
+      - name: Check the Python pipeline on generated inputs
+        if: *training
+        run: sh training/check.sh
 
       - name: Build and test
         if: *full

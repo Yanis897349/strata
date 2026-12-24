@@ -30,6 +30,16 @@ fn main() -> Result<()> {
             "-D",
             "warnings",
         ],
+        &[
+            "rustdoc",
+            "--locked",
+            "-p",
+            "strata-core",
+            "--lib",
+            "--",
+            "-D",
+            "warnings",
+        ],
         &["test", "--locked", "--workspace"],
         // Tests enable GPUI's test-support feature. Also link the real app.
         &["build", "--locked", "--bin", "strata"],

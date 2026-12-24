@@ -5,26 +5,30 @@ from collections.abc import Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from contract import CONTRACT, Task
-from data import Pixels
-from errors import PipelineError
+from contract import CONTRACT, INPUT_SHAPE
+from errors import PipelineError, Reason
+from preprocess import Pixels
 
 type Labels = NDArray[np.bool_]
 type Scores = NDArray[np.float32 | np.float64]
 type Decisions = NDArray[np.int8 | np.int64]
 type Clusters = NDArray[np.int64] | Sequence[int]
 type Estimate = dict[str, int | float | list[float] | None]
+DECISION_DTYPES = (np.dtype(np.int8), np.dtype(np.int64))
+
+
+def _valid_labels(labels: Labels) -> bool:
+    return labels.dtype == np.bool_ and labels.ndim == 1 and labels.size > 0
 
 
 def check_scores(labels: Labels, scores: Scores) -> None:
     if (
-        labels.dtype != np.bool_
-        or labels.ndim != 1
-        or not labels.size
+        not _valid_labels(labels)
         or scores.shape != labels.shape
+        or scores.dtype not in (np.dtype(np.float32), np.dtype(np.float64))
         or not np.isfinite(scores).all()
     ):
-        raise PipelineError("Invalid labels or scores")
+        raise PipelineError(Reason.INVALID_SCORES)
 
 
 def cutoff(labels: Labels, scores: Scores) -> float:
@@ -32,7 +36,7 @@ def cutoff(labels: Labels, scores: Scores) -> float:
     check_scores(labels, scores)
     values = np.unique(scores)
     if len(values) < 2 or not labels.any() or labels.all():
-        raise PipelineError("Cannot select a threshold")
+        raise PipelineError(Reason.NO_THRESHOLD)
     # A midpoint can round down to the lower score, which is positive under >=.
     low, high = values[:-1], values[1:]
     mid = low / 2 + high / 2
@@ -46,44 +50,12 @@ def cutoff(labels: Labels, scores: Scores) -> float:
     return float(candidates[best])
 
 
-def signals(outputs: Scores) -> Decisions:
-    """-1 means inconclusive. The two checks can abstain independently."""
-    if outputs.ndim != 2 or outputs.shape[1] != 6:
-        raise PipelineError("Invalid measurement shape")
-    outside, lung, rib, alpha, span, threshold = outputs.T
-
-    def within(x: Scores, limits: tuple[float, float]) -> Labels:
-        lo, hi = limits
-        return (lo <= x) & (x <= hi)
-
-    if not (
-        within(outputs[:, :4], (0, 1)).all()
-        and within(span, (-1, 1)).all()
-        and np.all((threshold > 0) & (threshold < 1))
-    ):
-        raise PipelineError("Invalid model output")
-    valid_masks = within(lung, CONTRACT.lung_mean) & within(rib, CONTRACT.rib_energy)
-    valid_landmarks = within(span, CONTRACT.clavicle_span)
-    return np.stack(
-        (
-            np.where(valid_masks, outside >= threshold, -1),
-            np.where(valid_landmarks, alpha >= CONTRACT.rotation_cutoff, -1),
-        ),
-        axis=1,
-    ).astype(np.int8)
-
-
-def predictions(task: Task, outputs: Scores) -> tuple[Scores, Decisions]:
-    decisions = signals(outputs)
-    if task == "inspiration":
-        return outputs[:, 0], decisions[:, 0]
-    return outputs[:, 3], decisions[:, 1]
-
-
-def ridge(train: Pixels, labels: Labels, images: Pixels, border: bool) -> NDArray[np.float64]:
+def ridge(train: Pixels, labels: Labels, images: Pixels, *, border: bool) -> NDArray[np.float64]:
     """Compare whole-field and border-only 16x16 ridge classifiers on the same split."""
 
     def features(x: Pixels) -> NDArray[np.float64]:
+        if x.dtype != np.uint8 or x.ndim != 3 or x.shape[1:] != INPUT_SHAPE[2:] or not x.size:
+            raise PipelineError(Reason.EXPECTED_GRAYSCALE)
         block = CONTRACT.side // 16
         grid = x.reshape(len(x), 16, block, 16, block).mean((2, 4))
         if border:
@@ -92,23 +64,30 @@ def ridge(train: Pixels, labels: Labels, images: Pixels, border: bool) -> NDArra
             return grid[:, edge]
         return grid.reshape(len(x), -1)
 
+    if not _valid_labels(labels) or labels.shape != train.shape[:1]:
+        raise PipelineError(Reason.INVALID_CONTROL)
     x = features(train)
+    evaluation = features(images)
     mean = x.mean(0)
     scale = x.std(0).clip(min=1)
     x = (x - mean) / scale
     beta = np.linalg.solve(x.T @ x + len(x) * np.eye(x.shape[1]), x.T @ (labels - labels.mean()))
-    result: NDArray[np.float64] = ((features(images) - mean) / scale) @ beta + labels.mean()
+    result: NDArray[np.float64] = ((evaluation - mean) / scale) @ beta + labels.mean()
     return result
 
 
-def confusion(labels: Labels, decisions: Decisions) -> Estimate:
+def check_decisions(labels: Labels, decisions: Decisions) -> None:
     if (
-        labels.ndim != 1
-        or labels.dtype != np.bool_
+        not _valid_labels(labels)
         or decisions.shape != labels.shape
+        or decisions.dtype not in DECISION_DTYPES
         or not np.isin(decisions, (-1, 0, 1)).all()
     ):
-        raise PipelineError("Invalid decisions")
+        raise PipelineError(Reason.INVALID_DECISIONS)
+
+
+def confusion(labels: Labels, decisions: Decisions) -> Estimate:
+    check_decisions(labels, decisions)
     return {
         "images": len(labels),
         "positive": int(labels.sum()),
@@ -123,8 +102,15 @@ def confusion(labels: Labels, decisions: Decisions) -> Estimate:
 def bootstrap(clusters: Clusters, repeats: int) -> tuple[NDArray[np.float64], int]:
     """All images in a sampled cluster share its multiplicity, including duplicates."""
     ids = np.asarray(clusters)
-    if not ids.size or ids.ndim != 1 or (ids < 0).any() or repeats < 0:
-        raise PipelineError("Invalid bootstrap groups")
+    if (
+        not ids.size
+        or ids.ndim != 1
+        or ids.dtype.kind not in "iu"
+        or (ids < 0).any()
+        or type(repeats) is not int
+        or repeats < 0
+    ):
+        raise PipelineError(Reason.INVALID_GROUPS)
     _, inv = np.unique(ids, return_inverse=True)
     n = int(inv.max()) + 1
     weights = np.ones((1 + repeats, len(ids)))
@@ -135,12 +121,14 @@ def bootstrap(clusters: Clusters, repeats: int) -> tuple[NDArray[np.float64], in
 
 
 def means(observations: list[dict[str, float]], clusters: Clusters, repeats: int) -> Estimate:
+    if len(observations) != len(clusters):
+        raise PipelineError(Reason.MISSING_GROUPS)
     weights, _ = bootstrap(clusters, repeats)
     result: Estimate = {}
     for key in observations[0]:
         values = weights @ np.array([row[key] for row in observations]) / weights.sum(1)
         if not np.isfinite(values).all():
-            raise PipelineError("Nonfinite localization metric")
+            raise PipelineError(Reason.NONFINITE_LOCALIZATION)
         result[key] = float(values[0])
         if repeats:
             result[key + "_ci95"] = np.quantile(values[1:], [0.025, 0.975]).tolist()
@@ -158,7 +146,7 @@ def estimates(
     check_scores(labels, scores)
     result = confusion(labels, decisions)
     if len(clusters) != len(labels):
-        raise PipelineError("Missing bootstrap groups")
+        raise PipelineError(Reason.MISSING_GROUPS)
     weights, groups = bootstrap(clusters, repeats)
     result["clusters"] = groups
     # Conditional accuracy is on decided images. Keep the full denominators above.
@@ -180,9 +168,11 @@ def estimates(
             )
 
     if baseline is not None and (
-        baseline.shape != labels.shape or not np.isin(baseline[valid], (0, 1)).all()
+        baseline.shape != labels.shape
+        or baseline.dtype not in DECISION_DTYPES
+        or not np.isin(baseline[valid], (0, 1)).all()
     ):
-        raise PipelineError("Invalid paired control")
+        raise PipelineError(Reason.INVALID_CONTROL)
     # Always retain the original observation. Intervals use only paired draws
     # containing both classes, even if only one class has a point estimate.
     keep[0] = True

@@ -5,8 +5,8 @@ use gpui::{
 };
 
 use super::{
-    CloseWindow,
     controls::icon,
+    interaction::CloseWindow,
     ui::{BORDER, FG, MUTED},
 };
 

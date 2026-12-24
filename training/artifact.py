@@ -2,6 +2,8 @@
 
 import json
 import os
+import stat
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from hashlib import sha256
@@ -9,22 +11,30 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from contract import CONTRACT
-from errors import PipelineError
+from errors import PipelineError, Reason
 
 
 def private_directory(directory: Path) -> Path:
-    directory = directory.expanduser()
-    if directory.is_symlink() or directory.parent.is_symlink():
-        raise PipelineError("Use a local directory without symlinks")
+    directory = directory.expanduser().absolute()
+    for entry in reversed((directory, *directory.parents)):
+        if entry.is_symlink():
+            # macOS exposes its system temporary directories through these aliases.
+            if (
+                sys.platform == "darwin"
+                and entry in (Path("/tmp"), Path("/var"))
+                and entry.resolve() == Path("/private") / entry.name
+            ):
+                continue
+            raise PipelineError(Reason.SYMLINKED_DIRECTORY)
     root = directory.resolve()
     if root.is_relative_to(Path(__file__).resolve().parents[1]) or any(
         (p / ".git").exists(follow_symlinks=False) for p in (root, *root.parents)
     ):
-        raise PipelineError("Use a private directory outside all checkouts")
+        raise PipelineError(Reason.INSIDE_CHECKOUT)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = root.stat(follow_symlinks=False)
-    if info.st_mode & 0o077 or info.st_uid != os.getuid():
-        raise PipelineError("Use an owner-only directory")
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+        raise PipelineError(Reason.DIRECTORY_PERMISSIONS)
     return root
 
 
@@ -38,26 +48,30 @@ def exclusive(root: Path) -> Iterator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise PipelineError("Run directory is busy") from error
+            raise PipelineError(Reason.RUN_BUSY) from error
         yield
     finally:
         os.close(fd)
 
 
 def read_file(path: Path, limit: int = CONTRACT.max_model_bytes) -> bytes:
-    if not path.is_file(follow_symlinks=False) or not 0 < path.stat().st_size <= limit:
-        raise PipelineError("Expected a bounded regular file")
-    with path.open("rb") as stream:
-        payload = stream.read(limit + 1)
-    if not 0 < len(payload) <= limit:
-        raise PipelineError("Unexpected file length")
+    if not path.is_file(follow_symlinks=False):
+        raise PipelineError(Reason.INVALID_FILE)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise PipelineError(Reason.INVALID_FILE)
+        payload = stream.read(info.st_size + 1)
+    if len(payload) != info.st_size:
+        raise PipelineError(Reason.FILE_LENGTH)
     return payload
 
 
 def reviewed_graph(path: Path) -> bytes:
     payload = read_file(path)
     if sha256(payload).hexdigest() != CONTRACT.sha256:
-        raise PipelineError("Unrecognized export")
+        raise PipelineError(Reason.UNKNOWN_EXPORT)
     return payload
 
 

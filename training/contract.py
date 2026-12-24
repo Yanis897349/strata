@@ -1,17 +1,31 @@
 """The reviewed graph, input geometry and decision rules shared with Rust."""
 
 import json
+import math
 import re
+import struct
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, get_args
 
-from errors import PipelineError
+from errors import PipelineError, Reason
 
 Task = Literal["inspiration", "rotation"]
+Partition = Literal["train", "validation", "test"]
+Split = Literal[Partition, "excluded"]
 TASKS: tuple[Task, ...] = get_args(Task)
 SPEC = Path(__file__).with_name("quality-v1.json")
+IMAGE_RULES_FILE = "../core/image-rules.json"
+
+
+@dataclass(frozen=True, slots=True)
+class ImageRules:
+    source_sha256: bytes
+    max_bytes: int
+    max_side: int
+    max_pixels: int
+    unsupported_png_profiles: frozenset[bytes]
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,30 +51,131 @@ class Contract:
     verification: Verification
 
 
+def json_object(blob: bytes, reason: Reason) -> dict[str, object]:
+    """Reject ambiguous records, including duplicate fields in nested objects."""
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    def finite(text: str) -> float:
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError
+        return value
+
+    try:
+        obj: object = json.loads(
+            blob, object_pairs_hook=unique, parse_float=finite, parse_constant=finite
+        )
+    except (ValueError, RecursionError) as error:
+        raise PipelineError(reason) from error
+    if not isinstance(obj, dict):
+        raise PipelineError(reason)
+    return obj
+
+
+def checked_digest(value: object, reason: Reason = Reason.INVALID_CONTRACT) -> str:
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise PipelineError(reason)
+    return value
+
+
+def _positive(value: object, maximum: int) -> int:
+    if type(value) is not int or not 0 < value <= maximum:
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    return value
+
+
+def image_rules() -> ImageRules:
+    """Load the decoder rules only for commands that process images."""
+    source = (SPEC.parent / IMAGE_RULES_FILE).read_bytes()
+    fields = json_object(source, Reason.INVALID_CONTRACT)
+    profiles = fields.pop("unsupported_png_profiles", None)
+    if (
+        not isinstance(profiles, list)
+        or not profiles
+        or any(not isinstance(key, str) or not re.fullmatch("[ -~]{1,79}", key) for key in profiles)
+        or len(profiles) != len(set(profiles))
+    ):
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    rules = ImageRules(
+        source_sha256=sha256(source).digest(),
+        max_bytes=_positive(fields.pop("max_bytes", None), 2**32 - 1),
+        max_side=_positive(fields.pop("max_side", None), 2**32 - 1),
+        max_pixels=_positive(fields.pop("max_pixels", None), 2**32 - 1),
+        unsupported_png_profiles=frozenset(key.encode("ascii") for key in profiles),
+    )
+    if fields:
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    return rules
+
+
+def _fraction(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (float, int)) or not 0 < value <= 1:
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    return float(value)
+
+
+def _fp32(value: float) -> float:
+    # Installation uses only the standard library. Decisions use FP32 in both runtimes.
+    return float(struct.unpack("f", struct.pack("f", value))[0])
+
+
+def _bounds(value: object) -> tuple[float, float]:
+    if not isinstance(value, list) or len(value) != 2:
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    lo, hi = map(_fraction, value)
+    if not 0 < _fp32(lo) < _fp32(hi):
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    return lo, hi
+
+
 def load() -> Contract:
     source = SPEC.read_bytes()
-    fields = json.loads(source)
-    rules = Verification(**fields.pop("verification"))
-    for name in ("max_aspect", "lung_mean", "rib_energy", "clavicle_span"):
-        fields[name] = tuple(fields[name])
-    c = Contract(**fields, source_sha256=sha256(source).digest(), verification=rules)
+    fields = json_object(source, Reason.INVALID_CONTRACT)
+    filename = fields.pop("filename", None)
+    aspect = fields.pop("max_aspect", None)
+    rules = fields.pop("verification", None)
     if (
-        not re.fullmatch(r"[\w-]+\.onnx", c.filename)
-        or not all(
-            re.fullmatch("[0-9a-f]{64}", digest)
-            for digest in (c.sha256, rules.validation_sha256, rules.published_records_sha256)
-        )
-        or not 0 < c.max_model_bytes <= 64 * 1024**2
-        or not 0 < c.min_stddev < 128
-        or not 0 < c.side <= 4096
-        or c.side % 64
-        or not c.max_aspect[0] >= c.max_aspect[1] > 0
-        or not all(0 < lo < hi <= 1 for lo, hi in (c.lung_mean, c.rib_energy, c.clavicle_span))
-        or not 0 < c.rotation_cutoff < 1
-        or not 0 < rules.absolute_tolerance < 1
+        not isinstance(filename, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_-]+\.onnx", filename)
+        or not isinstance(aspect, list)
+        or len(aspect) != 2
+        or not isinstance(rules, dict)
     ):
-        raise PipelineError("Invalid quality release contract")
-    return c
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    major, minor = (_positive(x, 2**32 - 1) for x in aspect)
+    side = _positive(fields.pop("side", None), 4096)
+    cutoff = _fraction(fields.pop("rotation_cutoff", None))
+    tolerance = _fraction(rules.pop("absolute_tolerance", None))
+    if major < minor or side % 64 or not 0 < _fp32(cutoff) < 1 or tolerance >= 1:
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    contract = Contract(
+        source_sha256=sha256(source).digest(),
+        filename=filename,
+        sha256=checked_digest(fields.pop("sha256", None)),
+        max_model_bytes=_positive(fields.pop("max_model_bytes", None), 64 * 1024**2),
+        side=side,
+        max_aspect=(major, minor),
+        min_stddev=_positive(fields.pop("min_stddev", None), 127),
+        lung_mean=_bounds(fields.pop("lung_mean", None)),
+        rib_energy=_bounds(fields.pop("rib_energy", None)),
+        clavicle_span=_bounds(fields.pop("clavicle_span", None)),
+        rotation_cutoff=cutoff,
+        verification=Verification(
+            absolute_tolerance=tolerance,
+            validation_sha256=checked_digest(rules.pop("validation_sha256", None)),
+            published_records_sha256=checked_digest(rules.pop("published_records_sha256", None)),
+        ),
+    )
+    if fields or rules:
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    return contract
 
 
 CONTRACT = load()
+INPUT_SHAPE = (1, 1, CONTRACT.side, CONTRACT.side)
+OUTPUT_SHAPE = (1, 6)

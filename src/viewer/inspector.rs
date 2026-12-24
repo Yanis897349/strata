@@ -7,12 +7,13 @@ use gpui::{
 };
 
 use super::{
-    Command, ScrollInspector, Study, Viewer, WindowStep,
+    Study, Viewer,
     controls::{Controls, Style, transition},
+    interaction::{Command, ScrollInspector, WindowStep},
     skeleton::block,
     ui::{BORDER, Dock, FG, Layout, MUTED, PANEL, row},
 };
-use strata::imaging::{BINS, Curve, Source};
+use strata_core::imaging::{BINS, Curve, Source};
 
 pub(super) const WIDTH: f32 = 256.;
 const STEPPER_WIDTH: f32 = 164.;
@@ -27,7 +28,7 @@ pub(super) struct Inspector {
 }
 
 impl Inspector {
-    pub fn new(cx: &mut App) -> Self {
+    pub(super) fn new(cx: &mut App) -> Self {
         Self {
             visible: None,
             scroll: ScrollHandle::new(),
@@ -35,24 +36,24 @@ impl Inspector {
         }
     }
 
-    pub fn reset_scroll(&self) {
+    pub(super) fn reset_scroll(&self) {
         self.scroll.set_offset(Default::default());
     }
 
-    pub fn reveal_controls(&self, window: &Window, cx: &App) {
+    pub(super) fn reveal_controls(&self, window: &Window, cx: &App) {
         // All interactive rows fit at the top even at the minimum window size.
         if self.focus.contains_focused(window, cx) {
             self.reset_scroll();
         }
     }
 
-    pub fn release_focus(&self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+    fn release_focus(&self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
         if self.focus.contains_focused(window, cx) {
             fallback.focus(window, cx);
         }
     }
 
-    pub fn page(&self, page: ScrollInspector, window: &Window) -> bool {
+    pub(super) fn page(&self, page: ScrollInspector, window: &Window) -> bool {
         if !self.focus.is_rendered(window) || self.scroll.max_offset().y <= px(0.) {
             return false;
         }
@@ -222,7 +223,7 @@ impl Study {
 }
 
 impl Inspector {
-    pub fn panel(
+    pub(super) fn panel(
         &self,
         layout: Layout,
         controls: &Controls,
@@ -351,7 +352,7 @@ impl Inspector {
         panel.child(adjustments).child(details)
     }
 
-    pub fn dock(&self, layout: Layout, viewer: Entity<Viewer>) -> impl IntoElement + use<> {
+    pub(super) fn dock(&self, layout: Layout, viewer: Entity<Viewer>) -> impl IntoElement + use<> {
         // Only deliberate toggles slide. Breakpoint changes during resizing snap
         // to the new layout. Build controls only after the spring chooses a width.
         let indicator = self.scroll_indicator();

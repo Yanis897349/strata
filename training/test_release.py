@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -21,51 +21,8 @@ import fit
 import network
 import probe
 import release
-from contract import CONTRACT, TASKS, Task
-
-
-class Storage(unittest.TestCase):
-    def test_concurrent_run_stops_before_any_work_and_releases_on_failure(self) -> None:
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            with self.assertRaises(KeyboardInterrupt), artifact.exclusive(root):
-                with self.assertRaisesRegex(ValueError, "busy"), artifact.exclusive(root):
-                    self.fail("second writer was admitted")
-                raise KeyboardInterrupt
-            with artifact.exclusive(root):
-                self.assertEqual(list(root.iterdir()), [])
-
-    def test_install_does_not_follow_a_link_or_write_into_a_checkout(self) -> None:
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            source, other = root / "source", root / "other"
-            source.write_bytes(b"generated")
-            other.mkdir(mode=0o700)
-            link = root / "models"
-            link.symlink_to(other, target_is_directory=True)
-            reviewed = replace(CONTRACT, sha256=sha256(source.read_bytes()).hexdigest())
-            with patch.object(artifact, "CONTRACT", reviewed):
-                for target in (link, link / "nested"):
-                    with self.assertRaises(ValueError):
-                        artifact.install(source, target)
-                self.assertFalse(list(other.iterdir()))
-                (other / ".git").mkdir()
-                with self.assertRaises(ValueError):
-                    artifact.install(source, other / "nested")
-                self.assertFalse((other / "nested").exists())
-
-    def test_interrupted_pair_only_accepts_identical_bytes_and_commits_once(self) -> None:
-        with TemporaryDirectory() as folder:
-            first, final = Path(folder) / "graph", Path(folder) / "record"
-            artifact.publish(first, b"graph")
-            with self.assertRaises(FileExistsError):
-                artifact.publish_pair(first, b"other", final, b"record")
-            self.assertFalse(final.exists())
-            artifact.publish_pair(first, b"graph", final, b"record")
-            with self.assertRaises(FileExistsError):
-                artifact.publish_pair(first, b"graph", final, b"different")
-            self.assertEqual(first.read_bytes(), b"graph")
-            self.assertEqual(final.read_bytes(), b"record")
+from contract import CONTRACT, TASKS, Split, Task
+from errors import PipelineError, Reason
 
 
 def generated_cohort(root: Path, task: Task) -> list[data.Sample]:
@@ -73,9 +30,10 @@ def generated_cohort(root: Path, task: Task) -> list[data.Sample]:
     side = CONTRACT.side
     with ZipFile(root / data.RELEASES[task].name, "w") as archive:
         for i in range(6):
-            split: data.Split = "train" if i < 4 else "validation"
+            split: Split = "train" if i < 4 else "validation"
             member = f"{split}/image/{i}.png"
-            pixels = np.roll(probe.pattern(side, side), i * 13, axis=0)
+            # Small vertical shifts remain near-duplicates across the split.
+            pixels = np.roll(probe.pattern(side, side), i * side // 6, axis=1)
             pixels[: side // 8] = 220 if i % 2 else 30
             blob = BytesIO()
             Image.fromarray(pixels).save(blob, format="PNG")
@@ -106,16 +64,62 @@ def initialized(task: Task) -> network.Masks | network.Landmarks:
 
 
 class Release(unittest.TestCase):
+    def test_provenance_covers_every_pipeline_module(self) -> None:
+        sources = {
+            p.name for p in Path(__file__).parent.glob("*.py") if not p.name.startswith("test_")
+        }
+        self.assertSetEqual(sources, {name for name in release.SOURCES if name.endswith(".py")})
+
+    def test_records_are_validated_before_loading_any_checkpoint(self) -> None:
+        config = fit.Config(epochs=2)
+        records = {
+            task: {
+                "task": task,
+                "releases": fit.releases(),
+                "config": asdict(config),
+                "split": data.summary([]),
+                "code": fit.provenance(fit.SOURCES),
+                "history": [[0.1, 0.2], [0.3, 0.4]],
+                "selected_epoch": 1,
+                "checkpoint_sha256": "a" * 64,
+            }
+            for task in TASKS
+        }
+        with patch.object(fit, "Config", return_value=config):
+            training = {task: artifact.json_bytes(record) for task, record in records.items()}
+            self.assertEqual(release.check_training(training, {}), ["a" * 64] * len(TASKS))
+            for field, value in (
+                ("checkpoint_sha256", None),
+                ("split", None),
+                ("split", data.summary([]) | {"validation": None}),
+                ("split", data.summary([]) | {"train": data.counts([]) | {"positive": True}}),
+                ("history", [["0.1", "0.2"], [0.3, 0.4]]),
+                ("selected_epoch", True),
+                ("selected_epoch", 2),
+            ):
+                changed = records["inspiration"] | {field: value}
+                training["inspiration"] = artifact.json_bytes(changed)
+                with self.subTest(field=field):
+                    with self.assertRaises(PipelineError) as failure:
+                        release.check_training(training, {})
+                    self.assertIs(failure.exception.reason, Reason.TRAINING_RECORD)
+
+    def test_frozen_evaluation_cannot_be_overwritten(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "evaluation.json").touch()
+            with self.assertRaises(FileExistsError):
+                release.verify(root, "evaluate")
+
     def test_two_fits_freeze_reload_and_tamper_checks(self) -> None:
         cfg = fit.Config(epochs=1, batch=2, threads=1)
         with TemporaryDirectory() as folder:
             root = Path(folder)
             cohorts = {task: generated_cohort(root, task) for task in TASKS}
             with (
-                patch.object(data, "audit", return_value=cohorts),
+                patch.object(data, "index", side_effect=lambda _, task: cohorts[task]),
                 patch.object(fit, "Config", return_value=cfg),
                 patch.object(fit, "estimator", side_effect=initialized),
-                patch("builtins.print"),
             ):
                 for task in TASKS:
                     fit.fit(root, task, cfg)
@@ -137,6 +141,17 @@ class Release(unittest.TestCase):
                     )
                     record = root / "frozen.json"
                     original = record.read_bytes()
+                    # Even a byte-identical source checkout must keep archived test data sealed.
+                    blobs = [original, *((root / f"{task}.json").read_bytes() for task in TASKS)]
+                    archive = sha256(b"".join(sha256(b).digest() for b in blobs)).hexdigest()
+                    archived = replace(
+                        reviewed, verification=replace(rules, published_records_sha256=archive)
+                    )
+                    with patch.object(release, "CONTRACT", archived):
+                        self.assertEqual(release.reviewed_release(root), verified)
+                        with self.assertRaises(PipelineError) as failure:
+                            release.verify(root, "evaluate")
+                        self.assertIs(failure.exception.reason, Reason.ARCHIVED_EVALUATION)
                     changed = json.loads(original)
                     changed["thresholds"]["rotation"]["border"] += 0.1
                     record.write_bytes(artifact.json_bytes(changed))

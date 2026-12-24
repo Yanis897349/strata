@@ -3,8 +3,11 @@ use gpui::{
     SpringAnimation, SpringConfig, Stateful, Svg, Window, div, prelude::*, px, rgb, svg, text,
 };
 
-use super::ui::{BORDER, FG, PANEL, STAGE, row};
-use super::{Command, Viewer, WindowStep};
+use super::{
+    Viewer,
+    interaction::{Command, WindowStep},
+    ui::{BORDER, FG, PANEL, STAGE, row},
+};
 
 pub(super) const SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
 pub(super) const WARNING: &str = "M12 3 2 21h20L12 3z M12 9v5 M12 17v.2";
@@ -209,7 +212,7 @@ pub(super) enum Style {
 }
 
 impl Style {
-    pub const fn height(self) -> f32 {
+    pub(super) const fn height(self) -> f32 {
         match self {
             Self::Primary | Self::Secondary => 42.,
             Self::Step => 28.,
@@ -233,11 +236,11 @@ pub(super) fn transition(on: bool) -> SpringAnimation<bool> {
 }
 
 impl Controls<'_> {
-    pub fn button(&self, command: Command, style: Style, show_label: bool) -> Stateful<Div> {
+    pub(super) fn button(&self, command: Command, style: Style, show_label: bool) -> Stateful<Div> {
         self.button_with_hint(command, style, show_label, None)
     }
 
-    pub fn button_with_hint(
+    pub(super) fn button_with_hint(
         &self,
         command: Command,
         style: Style,

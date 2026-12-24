@@ -1,0 +1,12 @@
+{
+  "max_bytes": 67108864,
+  "max_side": 8192,
+  "max_pixels": 16777216,
+  "unsupported_png_profiles": [
+    "XML:com.adobe.xmp",
+    "Raw profile type exif",
+    "Raw profile type xmp",
+    "exif",
+    "xmp"
+  ]
+}

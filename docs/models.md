@@ -21,22 +21,22 @@ The desktop uses only the pinned ONNX file.
 
 ## Check the pipeline
 
-With the [training environment](#reproduce-a-result) active, run the
-following from the repository root. Keep the developer tools separate
-from the packages used for fitting.
+For development on a POSIX host, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and run the same [check script](../training/check.sh) as CI from the repository root.
 
 ```sh
-python -m venv "$run/checks"
-"$run/checks/bin/python" -m pip install mypy==2.5.0 ruff==0.17.8
-"$run/checks/bin/ruff" check --no-cache training
-"$run/checks/bin/ruff" format --no-cache --check training
-"$run/checks/bin/mypy" --config-file training/pyproject.toml \
-  --python-executable "$(command -v python)" --cache-dir "$run/mypy" training
-python -m unittest discover -s training
+sh training/check.sh
 ```
 
-The tests use generated inputs, including a small two-task training and
-export run. They need no downloaded radiographs or installed model.
+The script creates separate temporary environments for Ruff and mypy and
+for the pinned CPU pipeline. The first run can download Python and packages.
+Use `UV_OFFLINE=1 sh training/check.sh` with a populated cache. The tests
+include a small two-task fit and export on generated inputs. They require
+no experiment directory, archives or installed model. With an existing
+training environment, run a focused case with
+`python -m unittest discover -s training -k odd_sized_pattern`.
+To check storage and installation with third-party packages disabled, use
+`python -ISB -m unittest discover -s training -p test_artifact.py` on Python 3.14.
 
 ## Reproduce a result
 
@@ -89,9 +89,13 @@ python training/run.py --root "$run" evaluate
 2. Each [fit](../training/fit.py) starts from random initialization. Rerun
    the same command after interruption to restore model, optimizer, schedule,
    random stream, history and best checkpoint. The first epoch and each fifth
-   epoch are saved. A changed signature or completed checkpoint stops the run.
-   Each private JSON record binds the environment, source hashes, Git revision
-   when available, archives, split counts, configuration, history and weights.
+   epoch are saved. Resume checks the signature, history, selected epoch,
+   schedule position and weight shapes and dtypes. A completed checkpoint
+   stops the run. Each private JSON record binds the environment, source
+   hashes, Git revision when available, archives, split counts, configuration,
+   history and weights.
+   If a recorded source changes, keep the old run intact. Use the original
+   revision to resume it or start in a new run directory.
 3. [Freeze](../training/release.py) fixes validation choices and publishes
    the self-contained graph before `frozen.json`. After interruption, rerun
    the command. A partial pair can be completed only with identical bytes.
@@ -141,8 +145,8 @@ and rebuilding both the probe and desktop.
 The [pinned digest](../training/quality-v1.json) identifies the reviewed
 `quality-v1.onnx`. With that file already present in `$run`, installation
 needs only the Python 3.14 standard library on POSIX. Use a local, owner-only
-model directory. The installer rejects symlinked destinations and different
-existing files. Reinstalling identical bytes is safe.
+model directory without symlinks in its path. The installer refuses to
+replace different bytes. Reinstalling identical bytes is safe.
 
 ```sh
 python3.14 training/run.py --root "$run" install
@@ -158,29 +162,35 @@ for the checks and supported inputs.
 ## Bring a model to the desktop
 
 Quality v1 accepts the [original 8-bit PNG samples](viewer.md#image-quality).
+Both readers reject APNG, including a single animation frame, and follow
+the same [orientation rules](architecture.md#ingestion). Include the
+[image rules](../core/image-rules.json) in the training source hashes.
 For each axis of length `n`, bin `i` spans `floor(i × n / 512)` up to,
 excluding, `floor((i + 1) × n / 512)`. Average each disjoint rectangle,
 round ties up and reject a reduced raster with standard deviation below
 eight gray levels. Divide by 255 to get FP32 NCHW `[1, 1, 512, 512]`.
-[Python](../training/data.py) and [Rust](../src/quality.rs) implement this
+[Python](../training/preprocess.py) and [Rust](../core/src/quality.rs) implement this
 independently. All further normalization is inside the [graph](../training/network.py).
 Average within each row, then across rows, for both the mean and the mean
 squared deviation. Summing an entire field at once amplified rounding
 differences beyond the score tolerance on a generated fixture.
 
 The opset 20 graph maps `image` to `measurements` of shape `[1, 6]`.
-The six FP32 values are the weighted rib fraction outside the lungs, mean
-lung activation, mean squared rib activation, absolute rotation index,
-signed clavicle span divided by 512 and the frozen inspiration cutoff.
+Check the full FP32 input and output shapes before selecting a row in
+Python and check the serialized graph interface before publication.
+The [six FP32 values](../training/measurements.py) are the weighted rib
+fraction outside the lungs, mean lung activation, mean squared rib activation,
+absolute rotation index, signed clavicle span divided by 512 and the frozen
+inspiration cutoff.
 They are geometric proxies. No probability calibration applies.
 
-The [probe](../examples/check_quality.rs) accepts length-prefixed files over
+The [probe](../core/examples/check_quality.rs) accepts length-prefixed files over
 POSIX pipes and rejects redirection to regular files. Before sending any
-image, its [Python client](../training/probe.py) checks the compiled contract
-digest and the viewer's file and pixel limits. Rebuild the probe when the
-contract changes. For each input, require bit-identical preprocessed tensors,
-maximum absolute error at most 0.0001 across all six values and identical
-threshold and abstention decisions.
+image, its [Python client](../training/probe.py) checks the digests of both
+the model contract and the image rules embedded in the binary. Rebuild
+the probe after changing either file, the decoder or the protocol. For each input,
+require bit-identical preprocessed tensors, maximum absolute error at most
+0.0001 across all six values and identical threshold and abstention decisions.
 Check four generated sizes first, then every held-out input. Never send
 individual results to a terminal or log.
 

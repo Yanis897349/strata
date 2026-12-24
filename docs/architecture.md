@@ -4,8 +4,12 @@
 [viewer](../src/viewer.rs). Closing the last window quits the app. On Linux,
 connect to the desktop session before opening a window. If the display server
 is missing or unreachable, exit with guidance and omit its path.
-The [verification tool](../xtask/src/main.rs) is a separate Cargo package.
-It does not ship with the app.
+
+The desktop package owns GPUI. [`strata-core`](../core/Cargo.toml) owns
+imaging and quality checks. A [workspace test](../xtask/tests/architecture.rs)
+rejects GPUI anywhere in the core dependency graph, including dependencies
+specific to a feature, target or example. The parity example and the separate
+[verification tool](../xtask/src/main.rs) are for development only.
 
 Use the desktop's title bar where available. When a compositor leaves
 [decorations](../src/viewer/decorations.rs) to the app, follow its button
@@ -30,19 +34,36 @@ or guarantee erasure of process or GPU memory.
 
 ## Ingestion
 
-[Imaging](../src/imaging/mod.rs) has no GPUI dependency. It reads one regular
-file in bounded chunks, checks the [viewer limits](viewer.md#supported-files)
-before allocating sample buffers and dispatches by content. A
+[Imaging](../core/src/imaging/mod.rs) reads one regular file in bounded
+chunks and dispatches by content. It checks the file and dimension limits
+before allocating sample buffers. The desktop embeds the [image rules](../core/image-rules.json)
+at build time. Python reads the same file when preprocessing images. A
 [Part 10 prefix](https://dicom.nema.org/medical/dicom/current/output/chtml/part10/chapter_7.html)
 at byte 128 takes priority because the preamble can resemble another file.
-The [raster path](../src/imaging/raster.rs) checks dimensions and channels
-before decoding. Read through the PNG end marker with checksum verification
-and check EXIF orientation even after the image data. Ignore text and ICC
-profiles. Use strict JPEG decoding because recovery can fill a truncated scan
-even if the file has an end marker. Reject animations, required rotations
-or flips, and trailing bytes after either format.
+The [raster path](../core/src/imaging/raster.rs) checks dimensions and channels
+before decoding. PNG readers can discard or overwrite duplicate metadata.
+Check [chunk order and uniqueness](https://www.w3.org/TR/png-3/#5ChunkOrdering)
+before either reader can make that choice. Reject repeated pixel density
+or EXIF chunks and any that follow image data. Verify checksums through
+the end marker.
 
-The [DICOM reader](../src/imaging/dicom/reader.rs) uses
+Check the [primary TIFF directory](https://www.itu.int/itudoc/itu-t/com16/tiff-fx/docs/tiff6.pdf#page=14)
+for at most one orientation tag, a single SHORT with value 1. An invalid
+tag can look absent to a decoder. Skip thumbnails and unrelated fields.
+Pillow can also take orientation from a PNG text profile. Reject the
+listed profile keywords in both readers without decompressing or parsing
+the profile. Ignore other text and ICC profiles.
+
+The JPEG decoder can retain only the last EXIF block. Walk the
+[JPEG markers](https://www.w3.org/Graphics/JPEG/itu-t81.pdf#page=35)
+through the end of the file, skipping length-delimited payloads and
+stuffed scan bytes. Accept JFIF density only in the first segment and
+at most one EXIF block before the first scan. Use strict decoding because
+recovery can fill a truncated scan even if the file has an end marker.
+Reject animations, transparency, required rotations or flips, and trailing
+bytes after either format.
+
+The [DICOM reader](../core/src/imaging/dicom/reader.rs) uses
 [VynaDCM core](https://docs.rs/vyna-dcm-core/0.6.1/vyna_dcm_core/) for the
 dictionary, value representations, transfer syntaxes and UIDs. A small
 borrowed reader limits parsing to the supported subset. We evaluated
@@ -66,7 +87,7 @@ maintained general reader before extending the transfer syntax list.
    only display-related fields and the UIDs used for consistency checks.
    Limit text reads to 1,024 bytes per field and decimal magnitudes to 10⁹.
    The reader does not validate the entire information object.
-3. [Decode](../src/imaging/dicom.rs) the exact expected pixel length, allowing
+3. [Decode](../core/src/imaging/dicom.rs) the exact expected pixel length, allowing
    the final even-length pad byte. Mask unused high bits, preserve the
    [stored values](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/chapter_8.html)
    as immutable 16-bit codes and interpret signed samples at their stored
@@ -84,7 +105,7 @@ observed non-padding values. A constant image maps to mid-gray in this mode.
 
 Build a lookup table over the stored codes for the selected
 [VOI function](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.2.html).
-The [window implementation](../src/imaging/window.rs) shares one interval
+The [window implementation](../core/src/imaging/window.rs) shares one interval
 between the grayscale mapping and histogram markers. LINEAR is the
 default when the function is absent or
 [empty](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_7.4.5.html).
@@ -128,7 +149,7 @@ the current drag. Dismissing it leaves an existing load alone, whichever
 finishes first. Block checks permit cooperative cancellation. A blocking
 read or codec call can finish later.
 
-[The viewport](../src/viewer/ui.rs) paints an opaque BGRA8
+[The viewport](../src/viewer/ui/viewport.rs) paints an opaque BGRA8
 [RenderImage](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/assets.rs#L42-L80)
 on a clipped canvas. It passes the entire destination to
 [paint_image](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/window.rs#L5917-L6029)
@@ -156,10 +177,11 @@ representative generated sizes.
 
 ## Interaction choices
 
-- The opening screen has one primary action and one hint covering file types
-  and drag and drop. Add supporting text when it changes what someone can do
-  next, such as explaining a gesture or how to recover from an error. This
-  follows the guidance on [empty states](https://www.carbondesignsystem.com/building-blocks/core/patterns/empty-states)
+- The [opening screen](../src/viewer/ui/landing.rs) has one primary action
+  and one hint covering file types and drag and drop. Add supporting text
+  when it helps someone take the next step, such as using a gesture or
+  recovering from an error. See the guidance on
+  [empty states](https://www.carbondesignsystem.com/building-blocks/core/patterns/empty-states)
   and [hint text](https://design-system.service.gov.uk/patterns/question-pages/#hint-text).
 - The [film illustration](../src/viewer/film.rs) appears only on the empty
   screen. The initial light sweep reveals bundled vector artwork. GPUI then
@@ -179,8 +201,10 @@ representative generated sizes.
   controls keep accessible names, tooltips and a [shortcut guide](viewer.md#controls).
 - Keep [keyboard focus visible](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html).
   The inspector accepts input only when fully open. Scrolling its controls
-  away releases their focus. Tabbing back reveals them. Escape bindings
-  distinguish closing the guide, cancelling a load and closing an image.
+  away releases their focus. Tabbing back reveals them. The
+  [Escape bindings](../src/viewer/interaction.rs) distinguish closing the
+  guide or quality panel, cancelling a load and closing an image. Check
+  which panel is active before handling a delayed close or stepper action.
 - [Short transitions](https://learn.microsoft.com/en-us/windows/apps/design/motion/timing-and-easing)
   give feedback on controls. The inspector can reverse direction mid-slide.
   While closing, the dock remembers which panel to draw without holding on
@@ -202,8 +226,8 @@ representative generated sizes.
 
 ## Local quality checks
 
-The desktop and [parity probe](../examples/check_quality.rs) share the same
-[imaging](../src/imaging/mod.rs) and [quality](../src/quality.rs) library.
+The desktop and [parity probe](../core/examples/check_quality.rs) share the same
+[imaging](../core/src/imaging/mod.rs) and [quality](../core/src/quality.rs) library.
 They build the [versioned input](models.md#bring-a-model-to-the-desktop)
 from immutable stored samples. The PNG decoder preserves the original bit
 depth and checks pixel aspect before casting to display precision. A packed
@@ -226,9 +250,10 @@ Display and analysis use the same [worker lifecycle](../src/viewer.rs)
 with independent cancellation tokens. Check for cancellation between rows
 and around blocking operations. A running kernel can finish after
 cancellation. Hold the slot until its callback returns and accept the
-result only for the original source, a live token and a pending request. A later confirmation can wait
-in the new study. Replacing the selection drops the prior result. Closing
-the panel cancels pending work and preserves completed checks for that image.
+result only for the original source, a live token and a pending request.
+A later confirmation can wait in the new study. Replacing the selection
+drops the prior result. Closing the panel cancels pending work and preserves
+completed checks for that image.
 
 The panel keeps the view confirmation, current status and research warning
 visible. Hovering over a result shows its measurement. The info button
