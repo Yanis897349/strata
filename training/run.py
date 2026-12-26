@@ -5,13 +5,15 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn, get_args
 
 from errors import PipelineError, Reason
 
 if TYPE_CHECKING:
+    import torch
+
     import fit
-    from contract import Task
+    from contract import DeviceChoice, Task
 
 
 Operation = Literal[
@@ -24,6 +26,7 @@ class Arguments(argparse.Namespace):
     command: Operation
     hint: str
     task: Task  # Only populated for the fit subcommand.
+    device: DeviceChoice
     stage: Literal["fetch", "audit", "fit", "freeze", "verify", "evaluate", "bench", "install"]
     side: int
 
@@ -34,6 +37,14 @@ def execute(args: Arguments) -> object:
     root = private_directory(args.root)
     with exclusive(root):
         return command(root, args)
+
+
+def training_device(args: Arguments) -> torch.device:
+    import execution
+
+    device = execution.select(args.device)
+    print(f"Training on {device} (deterministic FP32).", flush=True)
+    return device
 
 
 def command(root: Path, args: Arguments) -> object:
@@ -70,7 +81,7 @@ def command(root: Path, args: Arguments) -> object:
             else:
                 print(args.task, update, flush=True)
 
-        epoch = fit.fit(root, args.task, report=report)
+        epoch = fit.fit(root, args.task, device=training_device(args), report=report)
         print(f"Selected epoch {epoch}", flush=True)
     else:
         import release
@@ -119,7 +130,7 @@ def view_command(root: Path, args: Arguments) -> object:
     if args.stage == "fit":
         from view import fitting
 
-        return fitting.train(root, args.side, report=progress)
+        return fitting.train(root, args.side, device=training_device(args), report=progress)
     if args.stage == "freeze":
         from view import publish
 
@@ -139,7 +150,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def arguments() -> Arguments:
-    from contract import TASKS
+    from contract import TASKS, DeviceChoice
     from view.contract import SIDES
 
     parser = Parser(prog="training/run.py", description=__doc__)
@@ -151,6 +162,17 @@ def arguments() -> Arguments:
         sub.set_defaults(hint=hint)
         return sub
 
+    def device_option(sub: argparse.ArgumentParser) -> None:
+        sub.set_defaults(
+            hint="Check deterministic device support, available memory, run inputs and checkpoint."
+        )
+        sub.add_argument(
+            "--device",
+            choices=get_args(DeviceChoice),
+            default="auto",
+            help="auto requires MPS on Apple Silicon or NVIDIA CUDA. Select cpu explicitly.",
+        )
+
     add(
         "fetch",
         "download and verify the two public archives",
@@ -161,12 +183,9 @@ def arguments() -> Arguments:
         "verify files and report isolated partitions",
         "Check the pinned archives and the split and pixel contracts.",
     )
-    train = add(
-        "fit",
-        "fit or resume one estimator on CPU",
-        "Check the environment, archives, existing checkpoint and resume signature.",
-    )
+    train = commands.add_parser("fit", help="fit or resume one estimator")
     train.add_argument("task", choices=TASKS)
+    device_option(train)
     add(
         "freeze",
         "choose validation thresholds and export once",
@@ -205,9 +224,9 @@ def arguments() -> Arguments:
     stages = view.add_subparsers(dest="stage", required=True)
     stages.add_parser("fetch", help="download the pinned public research files")
     stages.add_parser("audit", help="build disjoint private partitions")
-    stages.add_parser("fit", help="train or resume one resolution").add_argument(
-        "side", type=int, choices=SIDES
-    )
+    view_fit = stages.add_parser("fit", help="train or resume one resolution")
+    view_fit.add_argument("side", type=int, choices=SIDES)
+    device_option(view_fit)
     stages.add_parser("freeze", help="select, calibrate and export once")
     stages.add_parser("verify", help="check parity and generated stress patterns")
     stages.add_parser("evaluate", help="compare each held-out image once")

@@ -15,9 +15,9 @@ OFFSET = (CONTRACT.side - FIELD) // 2
 BINS = FIELD // 2
 
 
-def mask_target(masks: NDArray[np.bool_]) -> Tensor:
+def mask_target(masks: NDArray[np.bool_], *, device: torch.device) -> Tensor:
     """Area-average the full-resolution foreground at the output resolution."""
-    return F.avg_pool2d(torch.from_numpy(masks).float(), 4)
+    return F.avg_pool2d(torch.from_numpy(masks).to(device=device, dtype=torch.float32), 4)
 
 
 def block(size: int, channels: int, stride: int | tuple[int, int] = 1) -> nn.Sequential:
@@ -135,10 +135,11 @@ def check_input(image: Tensor) -> None:
 def augment(image: Tensor, target: Tensor, task: Task) -> tuple[Tensor, Tensor]:
     """Joint affine transform. Flip both landmarks and their semantic order."""
     batch = len(image)
-    flip = torch.rand(batch) < 0.5
-    scale = 0.93 + torch.rand(batch) * 0.14
-    shift = (torch.rand(batch, 2) - 0.5) * 0.2
-    theta = torch.zeros(batch, 2, 3)
+    device = image.device
+    flip = torch.rand(batch, device=device) < 0.5
+    scale = 0.93 + torch.rand(batch, device=device) * 0.14
+    shift = (torch.rand(batch, 2, device=device) - 0.5) * 0.2
+    theta = image.new_zeros((batch, 2, 3))
     theta[:, 0, 0] = torch.where(flip, -scale, scale)
     theta[:, 1, 1] = scale
     theta[:, :, 2] = shift
@@ -148,20 +149,21 @@ def augment(image: Tensor, target: Tensor, task: Task) -> tuple[Tensor, Tensor]:
         return F.grid_sample(x, grid, padding_mode="border", align_corners=False)
 
     image = warp(image)
-    gain = 0.8 + torch.rand(batch, 1, 1, 1) * 0.4
+    gain = 0.8 + torch.rand(batch, 1, 1, 1, device=device) * 0.4
     image = gain * image + torch.randn_like(image) * 0.03
     if task == "rotation":
         # X values in the original crop are pixel indices, not edge positions.
         half = FIELD // 2
         x = (target + 0.5 - half - shift[:, :1] * half) / theta[:, :1, 0] + (half - 0.5)
-        target = torch.where(flip[:, None], x[:, [1, 0, 2]], x)
+        right, left, center = x.unbind(1)
+        target = torch.where(flip[:, None], torch.stack((left, right, center), 1), x)
     else:
         target = warp(target)
     return image, target
 
 
 def bin_centers(logits: Tensor) -> Tensor:
-    return torch.arange(BINS, dtype=logits.dtype) * 2 + 0.5
+    return torch.arange(BINS, dtype=logits.dtype, device=logits.device) * 2 + 0.5
 
 
 def positions(logits: Tensor) -> Tensor:

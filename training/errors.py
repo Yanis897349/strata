@@ -45,10 +45,23 @@ class Reason(Enum):
     INVALID_PARTITIONS = "Incomplete reference or cluster overlap"
 
     TRAINING_CONFIG = "Invalid training configuration"
+    TRAINING_PRECISION = "Use float32 without autocast or conflicting precision overrides"
+    NO_GPU = "No supported GPU available. Use --device cpu for an explicit CPU fit"
+    MPS_UNAVAILABLE = "MPS requires Apple Silicon and a working MPS build of PyTorch"
+    CUDA_UNAVAILABLE = "CUDA requires an NVIDIA GPU, driver and CUDA build of PyTorch"
+    MPS_OPTIONS = (
+        "Unset PYTORCH_ENABLE_MPS_FALLBACK, PYTORCH_MPS_FAST_MATH and PYTORCH_MPS_PREFER_METAL"
+    )
+    MPS_FALLBACK = "An MPS operation requested CPU fallback. Training stopped"
+    CUDA_OPTIONS = (
+        "Restart with the required cuBLAS workspace and unset TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"
+    )
+    DEVICE_MISMATCH = "Training tensors must use the selected device"
     NON_DEVELOPMENT_DATA = "Non-development partition"
     PYTHON_VERSION = "Use Python 3.14"
     DEPENDENCY_VERSION = "Dependency version mismatch"
     INVALID_RESUME = "Invalid resume file"
+    CHECKPOINT_CHECKSUMS = "Enable PyTorch checkpoint checksums before saving"
     CHANGED_CONFIG = "Run configuration changed"
     NONFINITE_TRAINING = "Nonfinite training run"
     CHECKPOINT_EXISTS = "Checkpoint already exists"

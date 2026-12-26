@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import torch
 from PIL import Image
 
 import data
@@ -18,6 +19,48 @@ from errors import PipelineError, Reason
 
 
 class CommandLine(unittest.TestCase):
+    def test_both_fits_require_a_gpu_by_default_and_forward_an_explicit_cpu(self) -> None:
+        with TemporaryDirectory() as folder, patch("os.umask"):
+            for command, function in (
+                (["fit", "rotation"], "fit.fit"),
+                (["view", "fit", "128"], "view.fitting.train"),
+            ):
+                argv = ["run.py", "--root", folder, *command]
+                with (
+                    patch("sys.argv", argv),
+                    patch("sys.stderr", new_callable=StringIO) as errors,
+                    patch("execution.select", side_effect=PipelineError(Reason.NO_GPU)) as select,
+                    patch(function) as train,
+                ):
+                    self.assertEqual(run.main(), 1)
+                    select.assert_called_once_with("auto")
+                    train.assert_not_called()
+                    self.assertIn("--device cpu", errors.getvalue())
+                    self.assertNotIn(folder, errors.getvalue())
+                with (
+                    patch("sys.argv", [*argv, "--device", "cpu"]),
+                    patch("sys.stdout", new_callable=StringIO) as output,
+                    patch(function, return_value=1) as train,
+                ):
+                    self.assertEqual(run.main(), 0)
+                    self.assertEqual(train.call_args.kwargs["device"], torch.device("cpu"))
+                    self.assertIn("Training on cpu", output.getvalue())
+
+    def test_device_options_are_exclusive_to_fit(self) -> None:
+        for command in (
+            ["freeze", "--device", "cpu"],
+            ["view", "verify", "--device", "mps"],
+            ["fit", "inspiration", "--device", "private-marker"],
+        ):
+            with (
+                patch("sys.argv", ["run.py", "--root", ".", *command]),
+                patch("sys.stderr", new_callable=StringIO) as errors,
+                self.assertRaises(SystemExit) as exit_code,
+            ):
+                run.arguments()
+            self.assertEqual(exit_code.exception.code, 2)
+            self.assertNotIn("private-marker", errors.getvalue())
+
     def test_audit_reports_cross_collection_counts_without_record_details(self) -> None:
         def index(_: Path, task: Task) -> list[data.Sample]:
             split: Split = "train" if task == "rotation" else "test"

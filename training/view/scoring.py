@@ -104,7 +104,7 @@ def temperatures(logits: Tensor, labels: Tensor) -> list[float]:
         or not logits.isfinite().all()
     ):
         raise PipelineError(Reason.INVALID_SCORES)
-    grid = torch.linspace(0.5, 4, 141, dtype=torch.float64)
+    grid = torch.linspace(0.5, 4, 141, dtype=torch.float64, device=logits.device)
     chosen = []
     for y, z in zip(target.T, logits.T, strict=True):
         if not torch.any(y == 0) or not torch.any(y == 1):

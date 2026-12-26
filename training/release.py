@@ -1,9 +1,7 @@
 """Publish a frozen graph and verify its identity before any inference or timing."""
 
 from collections.abc import Mapping
-from dataclasses import asdict
 from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 from time import perf_counter
 from typing import Literal, TypedDict
@@ -11,17 +9,20 @@ from typing import Literal, TypedDict
 import torch
 
 import artifact
+import checkpoint
 import data
 import evaluate
+import execution
 import fit
 import measurements
 import preprocess
 import probe
-from contract import CONTRACT, INPUT_SHAPE, OUTPUT_SHAPE, TASKS, Task, checked_digest, json_object
+from contract import CONTRACT, INPUT_SHAPE, OUTPUT_SHAPE, TASKS, Task, json_object
 from errors import PipelineError, Reason
 from network import Landmarks, Masks, Quality
 
-SOURCES = (*fit.SOURCES, "metrics.py", "evaluate.py", "probe.py", "release.py")
+PUBLICATION_SOURCES = ("metrics.py", "evaluate.py", "probe.py", "release.py")
+SOURCES = (*fit.SOURCES, *PUBLICATION_SOURCES)
 
 
 class Reviewed(TypedDict):
@@ -45,19 +46,6 @@ def record_hashes(training: dict[Task, bytes]) -> dict[Task, str]:
     return {task: sha256(training[task]).hexdigest() for task in TASKS}
 
 
-def valid_split(split: object) -> bool:
-    if not isinstance(split, dict) or split.keys() != set(data.PARTITIONS):
-        return False
-    return all(
-        isinstance(row, dict)
-        and row.keys() == data.Counts.__required_keys__
-        and all(type(n) is int and n >= 0 for n in row.values())
-        and row["positive"] <= row["images"]
-        and row["clusters"] <= row["subjects"] <= row["images"]
-        for row in split.values()
-    )
-
-
 def check_training(
     training: dict[Task, bytes],
     environment: dict[str, str],
@@ -65,49 +53,21 @@ def check_training(
     published: bool = False,
     cohorts: dict[Task, list[data.Sample]] | None = None,
 ) -> list[str]:
-    config = fit.Config()
-    expected_settings = asdict(config)
-    code = fit.provenance(fit.SOURCES)
-    hashes = []
-    for task in TASKS:
-        record = json_object(training[task], Reason.TRAINING_RECORD)
-        history, _ = fit.checked_history(
-            record.get("history"),
-            record.get("selected_epoch"),
-            config.epochs,
-            Reason.TRAINING_RECORD,
-        )
-        split = record.get("split")
-        settings = record.get("config")
-        if (
-            record.get("task") != task
-            or record.get("releases") != fit.releases()
-            or not isinstance(settings, dict)
-            or settings != expected_settings
-            or any(
-                type(settings[key]) is not type(value) for key, value in expected_settings.items()
-            )
-            or any(record.get(k) != v for k, v in environment.items())
-            or (not published and record.get("code") != code)
-            or not valid_split(split)
-            or (cohorts is not None and split != data.summary(cohorts[task]))
-            or len(history) != config.epochs
-        ):
-            raise PipelineError(Reason.TRAINING_RECORD)
-        hashes.append(checked_digest(record.get("checkpoint_sha256"), Reason.TRAINING_RECORD))
-    return hashes
+    runs = {task: json_object(training[task], Reason.TRAINING_RECORD) for task in TASKS}
+    results = fit.plan(environment).results(runs, published=published)
+    if cohorts is not None and any(
+        runs[task]["split"] != data.summary(cohorts[task]) for task in TASKS
+    ):
+        raise PipelineError(Reason.TRAINING_RECORD)
+    return [results[task][1] for task in TASKS]
 
 
 def load_model(root: Path, hashes: list[str], cutoff: float) -> Quality:
-    net = Quality(Masks(), Landmarks(), cutoff)
-    modules = {module.task: module for module in (net.inspiration, net.rotation)}
-    for task, digest in zip(TASKS, hashes, strict=True):
-        module = modules[task]
-        weights = artifact.read_file(root / f"{task}.pt")
-        if sha256(weights).hexdigest() != digest:
-            raise PipelineError(Reason.CHECKPOINT_CHANGED)
-        state = torch.load(BytesIO(weights), map_location="cpu", weights_only=True)
-        module.load_state_dict(fit.checked_weights(module, state, Reason.CHECKPOINT_CHANGED))
+    with execution.CPU:
+        net = Quality(Masks(), Landmarks(), cutoff)
+        modules = {module.task: module for module in (net.inspiration, net.rotation)}
+        for task, digest in zip(TASKS, hashes, strict=True):
+            checkpoint.load(modules[task], root / f"{task}.pt", digest)
     return net.eval()
 
 
@@ -175,9 +135,9 @@ def export(
 ) -> bytes:
     import onnx
 
-    example = torch.zeros(INPUT_SHAPE)
+    example = torch.zeros(INPUT_SHAPE, dtype=torch.float32, device="cpu")
     program = torch.onnx.export(
-        net,
+        net.cpu().eval(),
         (example,),
         dynamo=True,
         opset_version=20,
@@ -223,7 +183,7 @@ def export(
 def freeze(root: Path) -> Frozen:
     if (root / "frozen.json").exists(follow_symlinks=False):
         raise FileExistsError
-    fit.configure(fit.Config())
+    fit.CONFIG.configure_cpu()
     environment = fit.environment()
     training = records(root)
     cohorts = data.audit(root).cohorts
@@ -260,7 +220,7 @@ def verify(
     destination = root / "evaluation.json"
     if test and destination.exists(follow_symlinks=False):
         raise FileExistsError
-    fit.configure(fit.Config())
+    fit.CONFIG.configure_cpu()
     frozen = reviewed_release(root, require_current=test)
     net = frozen_model(root, frozen)
     with probe.connect(root) as pipe:
@@ -279,7 +239,7 @@ def verify(
 @torch.no_grad()
 def benchmark(root: Path) -> dict[str, float]:
     """Compare after decoding. Exclude Python startup and the provenance audit."""
-    fit.configure(fit.Config())
+    fit.CONFIG.configure_cpu()
     pixels = probe.pattern(2788, 2446)
     frozen = reviewed_release(root)
     start = perf_counter()

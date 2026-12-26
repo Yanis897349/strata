@@ -7,6 +7,7 @@ from pathlib import Path
 from torch import Tensor
 
 import artifact
+import checkpoint
 import fit
 import release
 from contract import json_object
@@ -16,10 +17,7 @@ from view.sources import Label, Part
 
 SOURCES = (
     *fitting.SOURCES,
-    "metrics.py",
-    "evaluate.py",
-    "probe.py",
-    "release.py",
+    *release.PUBLICATION_SOURCES,
     "view/controls.py",
     "view/scoring.py",
     "view/publish.py",
@@ -28,7 +26,7 @@ SOURCES = (
 
 
 def records(root: Path) -> dict[int, bytes]:
-    return {s: artifact.read_file(root / f"view-{s}.json") for s in contract.SIDES}
+    return {side: artifact.read_file(root / f"{name}.json") for side, name in fitting.NAMES.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,17 +65,14 @@ def select(
     """Reconstruct the first minimum for each fit, then select by loss and resolution."""
     audit = cohort.checked_audit(audit_bytes, published=published)
     audit_sha256 = sha256(audit_bytes).hexdigest()
-    results = {}
-    hashes = {}
-    runs = []
-    for side in contract.SIDES:
-        raw = training[side]
-        run = json_object(raw, Reason.TRAINING_RECORD)
-        results[str(side)] = fitting.candidate(root, side, run, audit_sha256, published=published)
-        hashes[str(side)] = sha256(raw).hexdigest()
-        runs.append(run)
-    best = min(contract.SIDES, key=lambda s: (results[str(s)][0], s))
-    return Selection(best, results, audit_sha256, hashes, audit, runs)
+    runs = {side: json_object(training[side], Reason.TRAINING_RECORD) for side in contract.SIDES}
+    checked = fitting.plan(audit_sha256).results(runs, published=published)
+    for side, (_, digest) in checked.items():
+        checkpoint.verified_bytes(root / f"{fitting.NAMES[side]}.pt", digest)
+    results = {str(side): result for side, result in checked.items()}
+    hashes = {str(side): sha256(blob).hexdigest() for side, blob in training.items()}
+    best = min(checked, key=lambda s: (checked[s][0], s))
+    return Selection(best, results, audit_sha256, hashes, audit, list(runs.values()))
 
 
 @dataclass(frozen=True)
@@ -137,7 +132,7 @@ def freeze(root: Path) -> dict[str, object]:
     destination = root / "view-frozen.json"
     if destination.exists(follow_symlinks=False):
         raise FileExistsError
-    fit.configure(fitting.CONFIG)
+    fitting.CONFIG.configure_cpu()
     audit, training = cohort.audit_bytes(root), records(root)
     selected = select(root, audit, training)
     net = fitting.load(root, selected.side, selected.checkpoint)

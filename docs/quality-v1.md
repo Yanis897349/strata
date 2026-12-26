@@ -254,6 +254,8 @@ seed and opposite task orders. Both produced identical training histories,
 checkpoint files, validation records and the same [ONNX digest](../training/quality-v1.json).
 Training and export ran with network access denied. A generated training
 probe hit an assertion on the Metal backend, so both full runs used CPU.
+The [current training setup](models.md#choose-a-training-device) uses a
+different tensor layout on MPS. The measurements here apply to the reviewed run.
 
 Rust and Python produced exactly the same input tensor digest on the four
 generated fixtures, 72 [stress patterns](../training/probe.py) and every

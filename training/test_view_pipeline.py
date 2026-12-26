@@ -13,10 +13,13 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
+import torch
 
+import artifact
 import fit
 import probe
 from errors import PipelineError, Reason
+from test_execution import training_device
 from view import cohort, contract, fitting, model, publish, raster, testing
 from view.sources import Case, Label, Part
 
@@ -64,6 +67,8 @@ def response(
 
 class Pipeline(unittest.TestCase):
     def test_resuming_a_view_fit_reproduces_the_uninterrupted_checkpoint(self) -> None:
+        device = training_device()
+
         def interrupt(progress: fit.CheckpointProgress) -> None:
             if progress.epoch == 5:
                 raise KeyboardInterrupt
@@ -71,19 +76,47 @@ class Pipeline(unittest.TestCase):
         with (
             TemporaryDirectory() as folder,
             patch.object(raster, "examples", side_effect=examples),
-            patch.object(fitting, "CONFIG", fit.Config(epochs=6, batch=8, threads=1)),
+            patch.object(fitting, "CONFIG", replace(fitting.CONFIG, epochs=6, batch=8, threads=1)),
         ):
             continuous, resumed = Path(folder) / "continuous", Path(folder) / "resumed"
             for root in (continuous, resumed):
                 root.mkdir()
                 cohort.prepare(root)
-            fitting.train(continuous, 64)
+            fitting.train(continuous, 64, device=device)
             with self.assertRaises(KeyboardInterrupt):
-                fitting.train(resumed, 64, report=interrupt)
+                fitting.train(resumed, 64, device=device, report=interrupt)
             pending = resumed / "view-64.resume.pt"
             self.assertTrue(pending.is_file())
             self.assertFalse((resumed / "view-64.pt").exists())
-            fitting.train(resumed, 64)
+            # An interruption has no final JSON yet. Both the same fit and
+            # its partner must still check the saved provenance and selection.
+            original = pending.read_bytes()
+            state = torch.load(pending, weights_only=True)
+
+            def reject(reason: Reason, **changes: object) -> None:
+                torch.save(state | changes, pending)
+                for side in contract.SIDES:
+                    with (
+                        self.subTest(fields=tuple(changes), side=side),
+                        patch.object(
+                            cohort, "development", side_effect=AssertionError("opened fields")
+                        ),
+                    ):
+                        with self.assertRaises(PipelineError) as failure:
+                            fitting.train(resumed, side, device=device)
+                        self.assertIs(failure.exception.reason, reason)
+
+            record = json.loads(state["record"])
+            other_revision = artifact.json_bytes(record | {"revision": "e" * 40})
+            reject(Reason.CHANGED_CONFIG, record=other_revision)
+            record["execution"]["device"] = "mps:0" if device.type == "cpu" else "cpu"
+            reject(Reason.CHANGED_CONFIG, record=artifact.json_bytes(record))
+            reject(Reason.INVALID_RESUME, history=[])
+            reject(Reason.INVALID_RESUME, selected_epoch=True)
+            reject(Reason.INVALID_RESUME, best={} if state["best"] is None else None)
+            pending.write_bytes(original)
+            self.assertFalse((resumed / "view-128.pt").exists())
+            fitting.train(resumed, 64, device=device)
             self.assertFalse(pending.exists())
             for name in ("view-64.json", "view-64.pt"):
                 self.assertEqual(
@@ -158,13 +191,14 @@ class FrozenRelease(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.original = Path(cls.enterClassContext(TemporaryDirectory()))
-        config = fit.Config(epochs=2, batch=8, threads=1)
+        config = replace(fitting.CONFIG, epochs=2, batch=8, threads=1)
         cls.enterClassContext(patch.object(fitting, "CONFIG", config))
         with patch.object(raster, "examples", side_effect=examples):
             cohort.prepare(cls.original)
         for side in contract.SIDES:
-            fitting.train(cls.original, side)
-        cls.summary = publish.freeze(cls.original)
+            fitting.train(cls.original, side, device=training_device())
+        with patch("execution.select", side_effect=AssertionError("GPU selection at freeze")):
+            cls.summary = publish.freeze(cls.original)
         record = json.loads((cls.original / "view-frozen.json").read_bytes())
         proof = cls.summary["reproduction_sha256"]
         assert isinstance(proof, str)
@@ -190,9 +224,12 @@ class FrozenRelease(unittest.TestCase):
         side = min(runs, key=lambda s: min(row[1] for row in json.loads(runs[s])["history"]))
         self.assertEqual(json.loads(self.frozen.read_bytes())["validation"]["side"], side)
         reviewed = publish.reviewed(self.root, self.pin)
-        self.assertEqual(reviewed.load(self.root).classifier.side, side)
+        with torch.device("meta"):
+            screen = reviewed.load(self.root)
+        self.assertEqual(screen.classifier.side, side)
+        self.assertTrue(all(t.device.type == "cpu" for t in screen.state_dict().values()))
         with self.assertRaises(PipelineError) as failure:
-            fitting.train(self.root, 64)
+            fitting.train(self.root, 64, device=training_device())
         self.assertIs(failure.exception.reason, Reason.CHECKPOINT_EXISTS)
         with self.assertRaises(FileExistsError):
             publish.freeze(self.root)
@@ -211,6 +248,21 @@ class FrozenRelease(unittest.TestCase):
         runs[128]["selected_epoch"] = 2
         with self.assertRaises(PipelineError) as failure:
             select()
+        self.assertIs(failure.exception.reason, Reason.TRAINING_RECORD)
+
+    def test_selection_requires_matching_execution_records(self) -> None:
+        audit = cohort.audit_bytes(self.root)
+        training = publish.records(self.root)
+        run = json.loads(training[128])
+        run["execution"]["hardware"] += " changed"
+        training[128] = json.dumps(run).encode()
+        with self.assertRaises(PipelineError) as failure:
+            publish.select(self.root, audit, training)
+        self.assertIs(failure.exception.reason, Reason.CHANGED_CONFIG)
+        del run["execution"]
+        training[128] = json.dumps(run).encode()
+        with self.assertRaises(PipelineError) as failure:
+            publish.select(self.root, audit, training)
         self.assertIs(failure.exception.reason, Reason.TRAINING_RECORD)
 
     def test_cross_revision_reproduction_can_verify_but_cannot_reopen_test(self) -> None:

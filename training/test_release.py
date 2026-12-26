@@ -23,6 +23,7 @@ import probe
 import release
 from contract import CONTRACT, TASKS, Split, Task
 from errors import PipelineError, Reason
+from test_execution import training_device
 
 
 def generated_cohort(root: Path, task: Task) -> list[data.Sample]:
@@ -71,10 +72,12 @@ class Release(unittest.TestCase):
         self.assertSetEqual(sources, {name for name in release.SOURCES if name.endswith(".py")})
 
     def test_records_are_validated_before_loading_any_checkpoint(self) -> None:
-        config = fit.Config(epochs=2)
+        config = replace(fit.CONFIG, epochs=2)
         records = {
             task: {
                 "task": task,
+                "revision": None,
+                "execution": {"device": "cpu", "precision": "float32", "hardware": "generated"},
                 "releases": fit.releases(),
                 "config": asdict(config),
                 "split": data.summary([]),
@@ -85,10 +88,21 @@ class Release(unittest.TestCase):
             }
             for task in TASKS
         }
-        with patch.object(fit, "Config", return_value=config):
+        with patch.object(fit, "CONFIG", config):
             training = {task: artifact.json_bytes(record) for task, record in records.items()}
             self.assertEqual(release.check_training(training, {}), ["a" * 64] * len(TASKS))
+            other = {"device": "mps:0", "precision": "float32", "hardware": "generated"}
+            training["inspiration"] = artifact.json_bytes(
+                records["inspiration"] | {"execution": other}
+            )
+            with self.assertRaises(PipelineError) as failure:
+                release.check_training(training, {})
+            self.assertIs(failure.exception.reason, Reason.CHANGED_CONFIG)
             for field, value in (
+                ("execution", None),
+                ("execution", {"device": "auto", "precision": "float32", "hardware": "generated"}),
+                ("revision", False),
+                ("unknown_field", True),
                 ("checkpoint_sha256", None),
                 ("split", None),
                 ("split", data.summary([]) | {"validation": None}),
@@ -111,19 +125,98 @@ class Release(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 release.verify(root, "evaluate")
 
+    def test_interrupted_publication_and_partner_checks_before_reading_data(self) -> None:
+        cfg = replace(fit.CONFIG, epochs=1, batch=2, threads=1)
+        device = training_device()
+        publish = artifact.publish
+
+        def interrupt(path: Path, payload: bytes) -> None:
+            if path.suffix == ".pt":
+                raise KeyboardInterrupt
+            publish(path, payload)
+
+        with TemporaryDirectory() as folder, patch.object(fit, "CONFIG", cfg):
+            root = Path(folder)
+            cohorts = {task: generated_cohort(root, task) for task in TASKS}
+            record = root / "rotation.json"
+            weights = root / "rotation.pt"
+            with patch.object(data, "index", side_effect=lambda _, task: cohorts[task]):
+                with (
+                    patch.object(artifact, "publish", side_effect=interrupt),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    fit.fit(root, "rotation", device=device)
+                partial = record.read_bytes()
+                resume = root / "rotation.resume.pt"
+                saved = resume.read_bytes()
+                with (
+                    patch.object(torch.serialization, "get_crc32_options", return_value=False),
+                    self.assertRaises(PipelineError) as failure,
+                ):
+                    fit.fit(root, "rotation", device=device)
+                self.assertIs(failure.exception.reason, Reason.CHECKPOINT_CHECKSUMS)
+                self.assertFalse(weights.exists())
+                self.assertEqual(resume.read_bytes(), saved)
+                fit.fit(root, "rotation", device=device)
+                self.assertFalse(resume.exists())
+                self.assertEqual(record.read_bytes(), partial)
+            with patch.object(data, "audit", side_effect=AssertionError("opened data")):
+                for key, invalid in (
+                    ("task", "inspiration"),
+                    ("split", {}),
+                    ("history", []),
+                    ("selected_epoch", True),
+                    ("unknown", True),
+                ):
+                    with self.subTest(key=key):
+                        record.write_bytes(
+                            artifact.json_bytes(json.loads(partial) | {key: invalid})
+                        )
+                        with self.assertRaises(PipelineError) as failure:
+                            fit.fit(root, "inspiration", device=device)
+                        self.assertIs(failure.exception.reason, Reason.TRAINING_RECORD)
+                changed = json.loads(partial)
+                changed["execution"]["device"] = "mps:0" if device.type == "cpu" else "cpu"
+                record.write_bytes(artifact.json_bytes(changed))
+                with self.assertRaises(PipelineError) as failure:
+                    fit.fit(root, "inspiration", device=device)
+                self.assertIs(failure.exception.reason, Reason.CHANGED_CONFIG)
+                record.write_bytes(partial)
+                with (
+                    patch.object(
+                        fit, "environment", return_value=fit.environment() | {"torch": "other"}
+                    ),
+                    self.assertRaises(PipelineError) as failure,
+                ):
+                    fit.fit(root, "inspiration", device=device)
+                self.assertIs(failure.exception.reason, Reason.CHANGED_CONFIG)
+                weights.write_bytes(b"corrupt")
+                with self.assertRaises(PipelineError) as failure:
+                    fit.fit(root, "inspiration", device=device)
+                self.assertIs(failure.exception.reason, Reason.CHECKPOINT_CHANGED)
+            self.assertFalse((root / "inspiration.pt").exists())
+
     def test_two_fits_freeze_reload_and_tamper_checks(self) -> None:
-        cfg = fit.Config(epochs=1, batch=2, threads=1)
+        cfg = replace(fit.CONFIG, epochs=1, batch=2, threads=1)
+        device = training_device()
         with TemporaryDirectory() as folder:
             root = Path(folder)
             cohorts = {task: generated_cohort(root, task) for task in TASKS}
             with (
                 patch.object(data, "index", side_effect=lambda _, task: cohorts[task]),
-                patch.object(fit, "Config", return_value=cfg),
+                patch.object(fit, "CONFIG", cfg),
                 patch.object(fit, "estimator", side_effect=initialized),
             ):
                 for task in TASKS:
-                    fit.fit(root, task, cfg)
-                frozen = release.freeze(root)
+                    fit.fit(root, task, device=device)
+                    run = json.loads((root / f"{task}.json").read_bytes())
+                    self.assertEqual(run["execution"]["device"], str(device))
+                    self.assertEqual(run["config"], asdict(cfg))
+                    self.assertEqual(len(run["history"]), cfg.epochs)
+                with patch(
+                    "execution.select", side_effect=AssertionError("GPU selection at freeze")
+                ):
+                    frozen = release.freeze(root)
                 with self.assertRaises(FileExistsError):
                     release.freeze(root)
                 rules = replace(
@@ -138,7 +231,9 @@ class Release(unittest.TestCase):
                     patch.object(release, "CONTRACT", reviewed),
                 ):
                     verified = release.reviewed_release(root, require_current=True)
-                    net = release.frozen_model(root, verified)
+                    with torch.device("meta"):
+                        net = release.frozen_model(root, verified)
+                    self.assertTrue(all(t.device.type == "cpu" for t in net.state_dict().values()))
                     self.assertEqual(
                         float(net.cutoff.item()), verified["thresholds"]["inspiration"]["model"]
                     )

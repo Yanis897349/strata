@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -12,10 +12,12 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+import execution
 import preprocess
 import probe
 from contract import CONTRACT, INPUT_SHAPE
 from errors import PipelineError, Reason
+from test_execution import training_device
 from view import cohort, contract, controls, fitting, model, publish, raster, scoring, testing
 from view.contract import Decision, Thresholds
 from view.sources import Case, Label, Part
@@ -67,24 +69,29 @@ class Learning(unittest.TestCase):
                 model.targets(bad)
 
     def test_distinct_resolutions_share_parameters_and_cannot_mutate_the_cache(self) -> None:
-        torch.manual_seed(4)
+        torch.default_generator.manual_seed(4)
         x = torch.rand(6, 1, cohort.SIDE, cohort.SIDE)
         initial = x.clone()
         y = torch.arange(5).repeat(2)[:6]
-        train, refs = model.training_examples((x, y))
-        self.assertEqual(len(train), 10)
-        self.assertEqual(refs[-1].tolist(), [0, -1, -1])
-        transformed, truth = model.augment(train, refs)
-        self.assertEqual(transformed.shape, train.shape)
-        self.assertTrue(torch.equal(truth, refs))
-        self.assertTrue(torch.equal(x, initial))
+        device = training_device()
+        with execution.training(device, replace(fitting.CONFIG, threads=1)):
+            train, refs = model.training_examples((x, y), device=device)
+            self.assertEqual(len(train), 10)
+            self.assertEqual(refs[-1].tolist(), [0, -1, -1])
+            transformed, truth = model.augment(train, refs)
+            for value in (train, refs, transformed, truth):
+                self.assertEqual(value.device, device)
+            self.assertEqual(transformed.shape, train.shape)
+            self.assertTrue(torch.equal(truth, refs))
+            self.assertTrue(torch.equal(x, initial))
         weights = []
         for side in (64, 128):
-            torch.manual_seed(fitting.CONFIG.seed)
-            net = model.Classifier(side)
-            weights.append(torch.nn.utils.parameters_to_vector(net.parameters()).detach())
-            self.assertEqual(sum(p.numel() for p in net.parameters()), 150591)
-            self.assertEqual(net(x).shape, (6, 3))
+            with execution.training(device, replace(fitting.CONFIG, threads=1)):
+                with device:
+                    net = model.Classifier(side)
+                weights.append(torch.nn.utils.parameters_to_vector(net.parameters()).detach())
+                self.assertEqual(sum(p.numel() for p in net.parameters()), 150591)
+                self.assertEqual(net(x.to(device)).shape, (6, 3))
         self.assertTrue(torch.equal(*weights))
         with self.assertRaises(PipelineError):
             model.Classifier(32)

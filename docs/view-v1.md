@@ -52,7 +52,7 @@ Report the sources separately, including misses and abstentions.
 ## Cohort audit
 
 See [source terms and attribution](datasets.md#data-used-for-view-v1) and
-[reproduction steps](models.md#reproduce-view-v1). Only image intensities
+[training steps](models.md#train-a-view-candidate). Only image intensities
 reach the model. The [readers](../training/view/sources.py) use identifiers
 for grouping and NIH demographics for aggregate test slices.
 
@@ -136,10 +136,11 @@ the same 2 × 2 grid. One linear layer gives three logits. Each network has
 4.79 million multiply-accumulates at 64 and 19.17 million at 128. These
 counts omit pooling, preprocessing, normalization and activations.
 
-Use seed 3097, four CPU threads, 30 epochs, batches of 96 and AdamW with
-cosine decay from 0.002 and weight decay 0.005. Training alone applies
-horizontal flips, small rotations, translations, scaling, gamma changes,
-noise and random corner masks. Add 2,240 generated negatives at four scales.
+The reviewed run used seed 3097, four CPU threads, 30 epochs, batches of 96
+and AdamW with cosine decay from 0.002 and weight decay 0.005. Training
+alone applies horizontal flips, small rotations, translations, scaling,
+gamma changes, noise and random corner masks. Add 2,240 generated negatives
+at four scales.
 Balance positive and negative binary log losses within each batch and mask
 unknown targets. Weight chest and frontal at 25% each and PA at 50%.
 
@@ -318,7 +319,7 @@ Each row excludes the one low-contrast AP.
 
 We used an Apple M5 with ten CPU cores, 24 GiB of memory and macOS 27.0.1
 arm64. After acquisition, the audits, fits and exports ran with networking
-blocked. The [second run](models.md#reproduce-view-v1) reused the pinned
+blocked. The [second run](models.md#train-a-view-candidate) reused the pinned
 archives, repeated preprocessing and trained from scratch in a fresh
 Python 3.14.7 environment. The split files, audit, both training records
 and checkpoints, calibration record and ONNX export matched byte for byte.
@@ -364,7 +365,7 @@ less than 0.000000015.
 | PyTorch 2.16.0, four threads | 625,001 bytes | 21.50 ms | 12.97 ms | 15.76 ms | 579.1 MiB |
 | RTen 0.28.0, one inference thread | 608,530 bytes | 3.24 ms | 2.57 ms | 2.62 ms | 39.8 MiB |
 
-The [benchmark](models.md#reproduce-view-v1) starts with a decoded,
+The [benchmark](models.md#train-a-view-candidate) starts with a decoded,
 generated 2,788 × 2,446 image. Cold includes loading the checkpoint or
 export and the first prediction. The 101 warm trials include reduction,
 normalization, inference and the decision. Peak resident memory covers
