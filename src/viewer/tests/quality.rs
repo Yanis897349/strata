@@ -1,4 +1,33 @@
+mod screening;
+
 use super::*;
+use assessment::{Action, Stage, State};
+use strata_core::quality::{Error, view::Decision};
+
+const CONFIRM: &str = "Confirm PA & check";
+
+fn act(v: &mut Viewer, action: Action, cx: &mut Context<Viewer>) {
+    v.quality_action(v.analysis_revision, action, cx);
+}
+
+fn screen_as_pa(
+    window: &mut VisualTestContext,
+    viewer: &Entity<Viewer>,
+    cx: &mut TestAppContext,
+    keys: &str,
+) {
+    // Hold the callback so tests never depend on an installed graph.
+    viewer.update(cx, |v, _| {
+        assert_eq!(ready(v).quality, State::Unscreened);
+        v.analysis.start();
+    });
+    window.simulate_keystrokes(keys);
+    viewer.update(cx, |v, cx| {
+        assert_eq!(ready(v).quality, State::Pending(Stage::View));
+        let source = ready(v).frame.source.clone();
+        v.finish_analysis(&source, State::Screened(Ok(Decision::Pa)), cx);
+    });
+}
 
 fn flat_png() -> tempfile::NamedTempFile {
     let file = tempfile::NamedTempFile::new().expect("temporary file");
@@ -24,11 +53,7 @@ fn closing_quality_keeps_its_contents_during_the_slide(cx: &mut TestAppContext) 
     assert!(window.debug_bounds("inspector").is_some());
     assert!(window.debug_bounds("quality-details").is_some());
     assert!(window.debug_bounds("Width").is_none());
-    assert!(
-        window
-            .debug_bounds(Command::ConfirmQuality.label())
-            .is_none()
-    );
+    assert!(window.debug_bounds(CONFIRM).is_none());
     window.simulate_keystrokes("m");
     assert!(window.debug_bounds("inspector").is_none());
 }
@@ -41,29 +66,30 @@ fn quality_requires_confirmation_and_stays_accessible_at_minimum_size(cx: &mut T
     use_client_decorations(&mut window, cx);
     let file = flat_png();
     drop_files(&mut window, vec![file.path().into()]);
-    window.simulate_keystrokes("m q");
+    screen_as_pa(&mut window, &viewer, cx, "m q");
     let status = tree(&mut window);
-    assert!(status.contains(Command::ConfirmQuality.label()) && !status.contains("Full range"));
-    assert!(status.contains("original orientation") && status.contains("Research only"));
-    assert!(status.contains("can’t verify the anatomy or view"));
+    assert!(status.contains(CONFIRM) && !status.contains("Full range"));
+    assert!(status.contains("Research only"));
+    assert!(status.contains("Likely PA") && status.contains("view estimate can be wrong"));
+    assert!(status.contains("upright adult PA") && status.contains("original orientation"));
+    assert!(status.contains("Portable AP and mirrored images can pass"));
     assert!(status.contains("W 256") && status.contains("L 128"));
     assert!(viewer.read_with(cx, |v, _| !v.analysis.busy()));
     assert!(window.debug_bounds("quality-details").is_none());
-    let panel = window.debug_bounds("inspector").expect("quality panel");
-    let summary = window
-        .debug_bounds("quality-panel")
-        .expect("quality summary");
-    assert!(
-        summary.top() >= panel.top() && summary.bottom() <= panel.bottom(),
-        "{panel:?} {summary:?}"
-    );
-    let button = window
-        .debug_bounds(Command::ConfirmQuality.label())
-        .expect("confirmation");
-    assert!(
-        button.top() >= panel.top() && button.bottom() <= panel.bottom(),
-        "{panel:?} {button:?}"
-    );
+    // The full toolbar leaves less vertical space than the narrow one.
+    for width in [560., 400.] {
+        window.simulate_resize(size(px(width), px(300.)));
+        window.run_until_parked();
+        let panel = window.debug_bounds("inspector").expect("quality panel");
+        for name in ["quality-panel", CONFIRM] {
+            let item = window.debug_bounds(name).expect("quality control");
+            assert!(
+                item.top() >= panel.top() && item.bottom() <= panel.bottom(),
+                "{width}: {panel:?} {item:?}"
+            );
+        }
+    }
+    let button = window.debug_bounds(CONFIRM).expect("confirmation");
     let footer = window
         .debug_bounds(Command::Quality.label())
         .expect("quality");
@@ -79,10 +105,7 @@ fn quality_requires_confirmation_and_stays_accessible_at_minimum_size(cx: &mut T
     );
     assert!(viewer.read_with(cx, |v, _| !v.analysis.busy()));
     window.simulate_keystrokes("pagedown pagedown shift-tab shift-tab shift-tab");
-    assert_eq!(
-        window.debug_bounds(Command::ConfirmQuality.label()),
-        Some(button)
-    );
+    assert_eq!(window.debug_bounds(CONFIRM), Some(button));
     press_enter(&mut window);
     let status = tree(&mut window);
     assert!(status.contains("Inconclusive") && !status.contains("Below cutoff"));
@@ -105,18 +128,17 @@ fn quality_requires_confirmation_and_stays_accessible_at_minimum_size(cx: &mut T
 fn cancelled_analysis_cannot_reach_a_replacement_or_consume_its_confirmation(
     cx: &mut TestAppContext,
 ) {
-    use assessment::State;
-    use strata_core::quality::{Assessment, Error, Measurement};
+    use strata_core::quality::{Assessment, Measurement};
 
     let (mut window, viewer) = launch(cx);
     let file = flat_png();
     drop_files(&mut window, vec![file.path().into()]);
-    window.simulate_keystrokes("m q");
+    screen_as_pa(&mut window, &viewer, cx, "m q");
     // Hold the first result at the worker/UI boundary while replacing the image.
     let (old, token) = viewer.update(cx, |v, cx| {
         let token = v.analysis.start();
-        v.quality_action(Command::ConfirmQuality, cx);
-        assert_eq!(ready(v).quality, State::Pending);
+        act(v, Action::Confirm, cx);
+        assert_eq!(ready(v).quality, State::Pending(Stage::Quality));
         (ready(v).frame.source.clone(), token)
     });
     assert!(tree(&mut window).contains("Cancel check"));
@@ -125,22 +147,22 @@ fn cancelled_analysis_cannot_reach_a_replacement_or_consume_its_confirmation(
     window.simulate_keystrokes("q");
     viewer.update(cx, |v, cx| {
         // A retry from the previous image cannot confirm the replacement.
-        v.quality_action(Command::RetryQuality, cx);
-        assert_eq!(ready(v).quality, State::Unconfirmed);
-        v.quality_action(Command::ConfirmQuality, cx);
+        act(v, Action::Retry(Stage::Quality), cx);
+        assert_eq!(ready(v).quality, State::Pending(Stage::View));
+        act(v, Action::Confirm, cx);
         assert!(Arc::ptr_eq(
             v.analysis.token.as_ref().expect("original worker"),
             &token
         ));
         v.finish_analysis(
             &old,
-            Ok(Assessment {
+            State::Finished(Ok(Assessment {
                 inspiration: Some(Measurement::new(0.5, 0.2).expect("valid measurement")),
                 rotation: Some(Measurement::new(0.5, 0.2).expect("valid measurement")),
-            }),
+            })),
             cx,
         );
-        assert_eq!(ready(v).quality, State::Pending);
+        assert_eq!(ready(v).quality, State::Pending(Stage::View));
         assert!(!Arc::ptr_eq(
             v.analysis.token.as_ref().expect("next worker"),
             &token
@@ -149,37 +171,34 @@ fn cancelled_analysis_cannot_reach_a_replacement_or_consume_its_confirmation(
     let status = tree(&mut window);
     assert!(!status.contains("Flagged"));
     viewer.update(cx, |v, cx| {
-        v.quality_action(Command::RetryQuality, cx);
-        assert_eq!(ready(v).quality, State::Finished(Err(Error::LowContrast)));
+        act(v, Action::Retry(Stage::Quality), cx);
+        assert_eq!(ready(v).quality, State::Screened(Err(Error::LowContrast)));
         assert!(!v.analysis.busy());
     });
 }
 
 #[gpui::test]
 fn closing_quality_cancels_even_if_the_same_image_is_reconfirmed(cx: &mut TestAppContext) {
-    use assessment::State;
-    use strata_core::quality::Error;
-
     let (mut window, viewer) = launch(cx);
     let file = flat_png();
     drop_files(&mut window, vec![file.path().into()]);
-    window.simulate_keystrokes("m q");
+    screen_as_pa(&mut window, &viewer, cx, "m q");
     window.update(|win, cx| {
         viewer.update(cx, |v, cx| {
             let source = ready(v).frame.source.clone();
             let first = v.analysis.start();
-            v.quality_action(Command::ConfirmQuality, cx);
+            act(v, Action::Confirm, cx);
             v.command(&Command::Inspector, win, cx);
             assert!(first.load(Ordering::Relaxed));
             assert_eq!(ready(v).quality, State::Finished(Err(Error::Cancelled)));
-            v.quality_action(Command::RetryQuality, cx);
+            act(v, Action::Retry(Stage::Quality), cx);
             assert!(ready(v).quality_panel.is_none());
             assert_eq!(ready(v).quality, State::Finished(Err(Error::Cancelled)));
 
             v.command(&Command::Quality, win, cx);
-            v.quality_action(Command::RetryQuality, cx);
-            v.finish_analysis(&source, Err(Error::Failed), cx);
-            assert_eq!(ready(v).quality, State::Pending);
+            act(v, Action::Retry(Stage::Quality), cx);
+            v.finish_analysis(&source, State::Finished(Err(Error::Failed)), cx);
+            assert_eq!(ready(v).quality, State::Pending(Stage::Quality));
             assert!(v.analysis.busy());
         })
     });
@@ -198,10 +217,10 @@ fn quality_readings_are_available_by_hover_and_keyboard(cx: &mut TestAppContext)
     use_client_decorations(&mut window, cx);
     let file = flat_png();
     drop_files(&mut window, vec![file.path().into()]);
-    window.simulate_keystrokes("m q");
+    screen_as_pa(&mut window, &viewer, cx, "m q");
     let source = viewer.update(cx, |v, cx| {
         v.analysis.start();
-        v.quality_action(Command::ConfirmQuality, cx);
+        act(v, Action::Confirm, cx);
         ready(v).frame.source.clone()
     });
     window.run_until_parked();
@@ -224,10 +243,10 @@ fn quality_readings_are_available_by_hover_and_keyboard(cx: &mut TestAppContext)
     viewer.update(cx, |v, cx| {
         v.finish_analysis(
             &source,
-            Ok(Assessment {
+            State::Finished(Ok(Assessment {
                 inspiration: None,
                 rotation: Some(Measurement::new(0.16, 0.2).expect("valid measurement")),
-            }),
+            })),
             cx,
         );
     });
@@ -258,29 +277,24 @@ fn quality_readings_are_available_by_hover_and_keyboard(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn quality_errors_and_cancellation_are_distinct_from_completed_checks(cx: &mut TestAppContext) {
-    use strata_core::quality::{Assessment, Error, Measurement};
+    use strata_core::quality::{Assessment, Measurement};
 
     let (mut window, viewer) = launch(cx);
     let small = png();
     drop_files(&mut window, vec![small.path().into()]);
     window.simulate_keystrokes("m q");
     let status = tree(&mut window);
-    assert!(
-        status.contains("Unsupported image") && !status.contains(Command::ConfirmQuality.label())
-    );
+    assert!(status.contains("Unsupported image") && !status.contains(CONFIRM));
     viewer.update(cx, |v, cx| {
-        v.quality_action(Command::ConfirmQuality, cx);
-        assert_eq!(
-            ready(v).quality,
-            assessment::State::Finished(Err(Error::Unsupported))
-        );
+        act(v, Action::Confirm, cx);
+        assert_eq!(ready(v).quality, State::Screened(Err(Error::Unsupported)));
         assert!(!v.analysis.busy());
     });
     let file = flat_png();
     drop_files(&mut window, vec![file.path().into()]);
-    window.simulate_keystrokes("q");
+    screen_as_pa(&mut window, &viewer, cx, "q");
     let source = viewer.read_with(cx, |v, _| ready(v).frame.source.clone());
-    let mut command = Command::ConfirmQuality;
+    let mut command = Action::Confirm;
     for (error, expected) in [
         (Error::Missing, "Model unavailable"),
         (Error::Incompatible, "Model rejected"),
@@ -290,30 +304,34 @@ fn quality_errors_and_cancellation_are_distinct_from_completed_checks(cx: &mut T
         window.update(|win, cx| {
             viewer.update(cx, |v, cx| {
                 v.analysis.start();
-                v.quality_action(command, cx);
+                act(v, command, cx);
                 if error == Error::Cancelled {
-                    v.command(&Command::CancelQuality, win, cx);
-                    v.finish_analysis(&source, Err(Error::Failed), cx);
+                    v.command(
+                        &Command::Analysis(v.analysis_revision, Action::Cancel(Stage::Quality)),
+                        win,
+                        cx,
+                    );
+                    v.finish_analysis(&source, State::Finished(Err(Error::Failed)), cx);
                 } else {
-                    v.finish_analysis(&source, Err(error), cx);
+                    v.finish_analysis(&source, State::Finished(Err(error)), cx);
                 }
             })
         });
         let status = tree(&mut window);
-        assert!(status.contains(expected) && status.contains(Command::RetryQuality.label()));
+        assert!(status.contains(expected) && status.contains("Retry check"));
         assert!(!status.contains("Below cutoff") && !status.contains("Flagged"));
-        command = Command::RetryQuality;
+        command = Action::Retry(Stage::Quality);
     }
     // A successful retry uses full precision even if both readings round to the cutoff.
     viewer.update(cx, |v, cx| {
         v.analysis.start();
-        v.quality_action(Command::RetryQuality, cx);
+        act(v, Action::Retry(Stage::Quality), cx);
         v.finish_analysis(
             &source,
-            Ok(Assessment {
+            State::Finished(Ok(Assessment {
                 inspiration: Some(Measurement::new(0.1999, 0.2).expect("valid measurement")),
                 rotation: Some(Measurement::new(0.2, 0.2).expect("valid measurement")),
-            }),
+            })),
             cx,
         );
     });
@@ -321,7 +339,7 @@ fn quality_errors_and_cancellation_are_distinct_from_completed_checks(cx: &mut T
     let status = tree(&mut window);
     assert!(status.contains("Below cutoff") && status.contains("Flagged"));
     assert_eq!(status.matches("Index near cutoff of 0.200").count(), 2);
-    assert!(!status.contains(Command::RetryQuality.label()));
+    assert!(!status.contains("Retry check"));
     viewer.read_with(cx, |v, _| {
         assert!(ready(v).frame.display.inverted && ready(v).tool == Tool::Pan);
         assert!(Arc::ptr_eq(&source, &ready(v).frame.source));

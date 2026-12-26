@@ -1,9 +1,10 @@
 # Model development
 
-Strata quality v1 has two separately trained anatomical estimators in one
-CPU graph. Read the [model card](quality-v1.md) for its intended use,
-training choices, test results and limitations. The [dataset guide](datasets.md)
-covers the original sources and terms.
+Strata uses two independent CPU graphs. [View v1](view-v1.md) screens
+the image and projection. [Quality v1](quality-v1.md) contains separate
+inspiration and rotation estimators. Each model card describes its intended
+use, training choices, evidence and limitations. Read the [dataset guide](datasets.md)
+for the original sources and terms.
 
 ## Data handling
 
@@ -17,7 +18,7 @@ redistribution for the specific data release. Use an approved, encrypted
 local volume outside cloud sync. Use an owner-only run directory outside
 all Git checkouts. Only one command can hold the directory lock at a time.
 Keep checkpoints and run records private. Never open untrusted checkpoints.
-The desktop uses only the pinned ONNX file.
+The desktop uses only pinned ONNX files.
 
 ## Check the pipeline
 
@@ -31,14 +32,131 @@ sh training/check.sh
 The script creates separate temporary environments for Ruff and mypy and
 for the pinned CPU pipeline. The first run can download Python and packages.
 Use `UV_OFFLINE=1 sh training/check.sh` with a populated cache. The tests
-include a small two-task fit and export on generated inputs. They require
+include small fits and exports for both graphs on generated inputs. They require
 no experiment directory, archives or installed model. With an existing
 training environment, run a focused case with
 `python -m unittest discover -s training -k odd_sized_pattern`.
-To check storage and installation with third-party packages disabled, use
-`python -ISB -m unittest discover -s training -p test_artifact.py` on Python 3.14.
+To check acquisition, storage and installation with third-party packages
+disabled, use these commands on Python 3.14.
 
-## Reproduce a result
+```sh
+python -ISB -m unittest discover -s training -p test_acquire.py
+python -ISB -m unittest discover -s training -p test_artifact.py
+```
+
+## Reproduce view v1
+
+Review the [data terms](datasets.md#data-used-for-view-v1) first. This run
+needs about 50 GiB for verified archives, plus space for the environment,
+temporary files and development tensors. Use a fresh encrypted, owner-only
+directory. On a POSIX host with the [build prerequisites](../CONTRIBUTING.md#build),
+run from the checkout root. Python 3.14.7, the [base requirements](../training/requirements.txt)
+and [PyArrow](../training/view/requirements.txt) reproduce the research environment.
+
+```sh
+umask 077
+parent="$HOME/.local/share/strata-research"
+mkdir -p "$parent"
+view=$(mktemp -d "$parent/view-v1.XXXXXXXX")
+uv venv --python 3.14.7 "$view/env"
+. "$view/env/bin/activate"
+uv pip install --only-binary :all: --torch-backend cpu \
+    -r training/requirements.txt -r training/view/requirements.txt
+uv pip check
+python training/run.py --root "$view" view fetch
+```
+
+Only `fetch` contacts data providers. It verifies archive sizes and hashes
+before reuse. The [downloader](../training/acquire.py) can resume NIH
+and Open-i partials after interruption. A response that ignores a requested
+offset cannot be appended. A completed partial with a wrong digest is
+discarded so the next attempt can start cleanly. The four loose-file
+releases become deterministic ZIPs. Read archives in place. Verify the
+rest offline.
+
+```sh
+python training/run.py --root "$view" view audit
+python training/run.py --root "$view" view fit 64
+python training/run.py --root "$view" view fit 128
+python training/run.py --root "$view" view freeze
+```
+
+1. Compare the [audit counts](view-v1.md#cohort-audit) before fitting.
+   The private cache holds pooled development fields, labels, grouped test
+   indices and integrity hashes. It contains no test tensors. Each consumer
+   verifies its file digest, layout and row count before using a partition.
+2. Fit both resolutions. Rerun the same command to resume from the first or
+   every fifth epoch. Checkpoint state and selection follow the quality
+   procedure below. Freeze selects one checkpoint, sets temperatures and
+   decision thresholds, tests sensitivity to hidden corners and altered
+   orientation, and fixes the PA/AP comparisons. The held-out labels never
+   choose these values.
+3. Repeat through freeze in a second private directory, without evaluation.
+   With `replay` pointing to that directory, compare two runs made with
+   the same checkout, revision and environment.
+
+```sh
+(
+  set -e
+  for file in view-cohort/audit.json view-cohort/TRAIN.npz view-cohort/SELECT.npz \
+              view-cohort/CALIBRATE.npz view-cohort/TEST.npz \
+              view-64.json view-64.pt view-128.json view-128.pt \
+              view-frozen.json view-v1.onnx
+  do
+    cmp -s "$view/$file" "$replay/$file"
+  done
+  echo "Both view runs match."
+)
+```
+
+4. Rebuild the parity probe with the [view contract](../training/view-v1.json).
+   Run the generated comparisons. Leave the held-out images sealed on a
+   reproduction. The published run has already been evaluated.
+
+```sh
+cargo build --locked --release --example check_quality
+python training/run.py --root "$view" view verify
+/usr/bin/time -l python training/run.py --root "$view" view bench
+STRATA_VIEW_MODEL="$view/view-v1.onnx" /usr/bin/time -l target/release/examples/check_quality bench-view
+```
+
+The timing flags above are for macOS. The reference and Rust each time
+one cold load and prediction, then 101 warm predictions on the same generated
+image. See [input and comparison rules](#bring-a-model-to-the-desktop).
+
+### Verify a view run
+
+The [verifier](../training/view/publish.py) checks both checkpoint files,
+their histories, the selected resolution, thresholds and actual graph bytes.
+It distinguishes two kinds of evidence.
+
+- `published_records_sha256` identifies the exact frozen record, the 64 and
+  128 training records and the audit, in that order. Only this archive may
+  use historical source hashes for generated verification and timing.
+- A new run must match the current source hashes at every stage. The audit
+  includes source hashes, so changing code changes the audit digest inside
+  the validation record. Verify the actual digest first, then substitute
+  only the published audit digest to check the original validation pin.
+  Both runs must match `reproduction_sha256`, which covers the split hashes,
+  counts, test-stream digest, training settings, histories, checkpoints,
+  calibration, decisions and graph. Only separately checked source provenance
+  and its references, plus the Git revision, are omitted from this comparison.
+
+Neither the published archive nor a reproduction that needs the original
+audit digest substituted can authorize another held-out evaluation. For a
+separately reviewed experiment with a fresh test cohort, `view evaluate`
+requires current records and the exact reviewed audit. It validates the
+group index before inference and publishes the aggregate report only after
+verifying the full test stream. It refuses to replace an existing report.
+Never tune against those results.
+
+## Quality v1 reference run
+
+The published **quality v1** run predates a presentation check on PNG text
+profiles. The [joint audit](quality-v1.md#cohort-audit) now excludes the
+affected STRAIGHT training participant from both pipelines. A fresh quality
+fit trains a **new candidate**. Keep the published graph and pins intact.
+View training uses the audited transfer cohort and requires no quality refit.
 
 The reference run used macOS arm64, Python 3.14.7 and the versions in
 [requirements.txt](../training/requirements.txt). Start from the repository
@@ -54,7 +172,7 @@ mkdir -p "$parent"
 run=$(mktemp -d "$parent/quality-v1.XXXXXXXX")
 python3.14 -m venv "$run/env"
 . "$run/env/bin/activate"
-python -m pip install --only-binary=:all: -r training/requirements.txt
+python -m pip install --only-binary=:all: -r training/requirements.txt -r training/view/requirements.txt
 python -m pip check
 python -m unittest discover -s training
 cargo build --locked --release --example check_quality
@@ -66,7 +184,7 @@ command in the active environment. The run records the complete PyTorch
 build, including the `+cpu` suffix.
 
 ```sh
-uv pip install --only-binary=:all: --torch-backend cpu -r training/requirements.txt
+uv pip install --only-binary=:all: --torch-backend cpu -r training/requirements.txt -r training/view/requirements.txt
 ```
 
 The [loader](../training/data.py) verifies the byte count and SHA-256 of
@@ -79,9 +197,6 @@ python training/run.py --root "$run" audit
 python training/run.py --root "$run" fit inspiration
 python training/run.py --root "$run" fit rotation
 python training/run.py --root "$run" freeze
-python training/run.py --root "$run" verify
-python training/run.py --root "$run" stress
-python training/run.py --root "$run" evaluate
 ```
 
 1. Check the [cohort counts](quality-v1.md#cohort-audit) before training.
@@ -90,7 +205,9 @@ python training/run.py --root "$run" evaluate
    the same command after interruption to restore model, optimizer, schedule,
    random stream, history and best checkpoint. The first epoch and each fifth
    epoch are saved. Resume checks the signature, history, selected epoch,
-   schedule position and weight shapes and dtypes. A completed checkpoint
+   random state, model tensors and AdamW buffers. It reconstructs the learning
+   rate schedule and compares optimizer settings before restoring them.
+   A completed checkpoint
    stops the run. Each private JSON record binds the environment, source
    hashes, Git revision when available, archives, split counts, configuration,
    history and weights.
@@ -99,13 +216,14 @@ python training/run.py --root "$run" evaluate
 3. [Freeze](../training/release.py) fixes validation choices and publishes
    the self-contained graph before `frozen.json`. After interruption, rerun
    the command. A partial pair can be completed only with identical bytes.
-   Verify checks the graph, checkpoints, training records, environment and
-   validation choices before comparing generated fixtures. Build the parity
-   probe in Cargo's default release target directory.
-4. [Stress](../training/probe.py) runs a second comparison on six generated
+   Keep new candidates separate until reviewed. For a pinned run, `verify`
+   checks the graph, checkpoints, training records, environment and validation
+   choices before comparing generated fixtures. Build the parity probe in
+   Cargo's default release target directory.
+4. [`stress`](../training/probe.py) runs a second comparison on six generated
    patterns at twelve sizes. It also counts non-radiographs that still produce
    measurements. These checks cannot validate projection or anatomy.
-5. Evaluate once, after verification. This requires the same source hashes
+5. Reserve `evaluate` for a new, verified experiment. This requires the same source hashes
    as training and freeze. It publishes aggregate `evaluation.json` only
    after all comparisons succeed and refuses to replace an existing report.
    Keep every case in the denominator, including abstentions. Do not tune
@@ -117,6 +235,14 @@ identifies the exact three original training and freeze records, which
 predate the current verifier. Those archived records can still run
 `verify`, `stress` and `bench` on generated inputs. This exception never
 authorizes another held-out evaluation.
+
+With `run` pointing to the original private archive, check the published
+quality model offline.
+
+```sh
+python training/run.py --root "$run" verify
+python training/run.py --root "$run" stress
+```
 
 To check reproducibility, repeat through `freeze` in a new shell with the
 same checkout and pinned packages. Keep the second test set sealed. In the
@@ -142,26 +268,69 @@ and rebuilding both the probe and desktop.
 
 ## Install locally
 
-The [pinned digest](../training/quality-v1.json) identifies the reviewed
-`quality-v1.onnx`. With that file already present in `$run`, installation
-needs only the Python 3.14 standard library on POSIX. Use a local, owner-only
+The [view](../training/view-v1.json) and [quality](../training/quality-v1.json)
+digests identify the reviewed exports. With `view-v1.onnx` already in `$view`
+and `quality-v1.onnx` in `$run`, installation needs only the Python 3.14
+standard library on POSIX. Use a local, owner-only
 model directory without symlinks in its path. The installer refuses to
 replace different bytes. Reinstalling identical bytes is safe.
 
 ```sh
+python3.14 training/run.py --root "$view" view install
 python3.14 training/run.py --root "$run" install
 cargo run --locked
 ```
 
-The app looks in `~/.strata/models/quality-v1.onnx`. Alternatively, set
-`STRATA_QUALITY_MODEL` to the absolute path of the same local file. Both
-routes enforce the same digest. The app has no downloader. It needs neither
+The app looks in `~/.strata/models/`. Alternatively, set `STRATA_VIEW_MODEL`
+and `STRATA_QUALITY_MODEL` to absolute paths to the corresponding local files.
+Both routes enforce the same pins. Screening alone needs only view v1.
+The app has no downloader. It needs neither
 the training environment nor the data archives. See [Image quality](viewer.md#image-quality)
 for the checks and supported inputs.
 
+### Exercise confirmation without a study
+
+This deliberately synthetic arrangement of ovals looks enough like a chest
+to reach confirmation in view v1. Use it to check the desktop workflow
+with both models installed. No real images or training records are needed.
+In an environment with NumPy and Pillow, run
+
+```sh
+example=$(mktemp -d)
+python - "$example/simulation.png" <<'PY'
+import sys
+
+import numpy as np
+from PIL import Image
+
+rng = np.random.default_rng(2401)
+y, x = np.ogrid[-1:1:640j, -1:1:640j]
+
+def oval(cx, cy, w, h):
+    return (1 + np.tanh(8 * (1 - ((x - cx) / w)**2 - ((y - cy) / h)**2))) / 2
+
+image = 25 + 145 * oval(0, .35, .91, 1.22)
+for side in (-1, 1):
+    image -= 90 * oval(.36 * side, -.07, .29, .66)
+    for row in range(9):
+        center = -.64 + row * .135 + (x - .38 * side)**2
+        image += 21 * oval(.42 * side, center, .36, .021)
+image += 55 * oval(.07, .33, .29, .39)
+image += rng.normal(0, 4, image.shape)
+Image.fromarray(image.round().clip(0, 255).astype(np.uint8)).save(sys.argv[1])
+PY
+```
+
+Drop `$example/simulation.png` into Strata and press `Q`. Verify that
+**Likely PA** appears without any quality readings. Close and reopen the
+panel. On this generated fixture only, exercise **Confirm PA & check** and
+verify the two result rows. The [simulation](view-v1.md#reproduction-and-deployment)
+has no reference anatomy or meaningful measurements. A future model
+may correctly reject it. Never tune a classifier to accept a test pattern.
+
 ## Bring a model to the desktop
 
-Quality v1 accepts the [original 8-bit PNG samples](viewer.md#image-quality).
+Both graphs accept the [original 8-bit PNG samples](viewer.md#image-quality).
 Both readers reject APNG, including a single animation frame, and follow
 the same [orientation rules](architecture.md#ingestion). Include the
 [image rules](../core/image-rules.json) in the training source hashes.
@@ -175,7 +344,17 @@ Average within each row, then across rows, for both the mean and the mean
 squared deviation. Summing an entire field at once amplified rounding
 differences beyond the score tolerance on a generated fixture.
 
-The opset 20 graph maps `image` to `measurements` of shape `[1, 6]`.
+The view graph maps `image` to three FP32 `probabilities` of shape `[1, 3]`.
+The [view model](../training/view/model.py) includes pooling, normalization
+and temperature scaling. The [decision rules](../training/view/scoring.py)
+and [Rust implementation](../core/src/quality/view.rs) share
+[boundary cases](../training/view-v1-cases.json). Compare all three scores
+within the same 0.0001 absolute tolerance and require identical decisions.
+The view probe checks the additional view contract digest and returns an
+explicit low-contrast status without predicting.
+
+The quality graph maps `image` to `measurements` of shape `[1, 6]`.
+Both exports use ONNX opset 20.
 Check the full FP32 input and output shapes before selecting a row in
 Python and check the serialized graph interface before publication.
 The [six FP32 values](../training/measurements.py) are the weighted rib

@@ -56,24 +56,34 @@ fn forced_study_and_weights_are_rejected_without_logging_paths() {
     let repo = repository();
     let root = repo.path();
     git(root, &["config", "core.ignoreCase", "false"]);
-    for file in [
+    let files = [
         "synthetic.DcM",
         "synthetic.dicom.gz",
         "synthetic.JPG",
         "synthetic.ONNX",
-    ] {
+        "synthetic.TgZ",
+        "synthetic.tgz.part",
+        "frontal.csv",
+        "lateral.csv",
+    ];
+    for file in files {
         fs::write(root.join(file), []).expect("empty placeholder");
         git(root, &["check-ignore", "--quiet", file]);
         git(root, &["add", "--force", file]);
     }
-    let error = check(root).expect_err("tracked artifacts");
-    assert!(error.contains("4 tracked file"), "{error}");
-    assert!(!error.contains("synthetic"));
+    let check_rejected = || {
+        let error = check(root).expect_err("tracked artifacts");
+        assert!(
+            error.contains(&format!("{} tracked file", files.len())),
+            "{error}"
+        );
+        assert!(!error.contains("synthetic"));
+        assert!(files.iter().all(|file| !error.contains(file)));
+    };
+    check_rejected();
 
     fs::write(root.join(".gitignore"), "").expect("unstaged rule change");
-    let error = check(root).expect_err("artifacts matching staged rules");
-    assert!(error.contains("4 tracked file"), "{error}");
-    assert!(!error.contains("synthetic"));
+    check_rejected();
 }
 
 #[test]

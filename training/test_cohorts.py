@@ -13,7 +13,6 @@ import tifffile
 import torch
 from PIL import Image
 
-import artifact
 import data
 import evaluate
 import metrics
@@ -53,7 +52,7 @@ class Cohorts(unittest.TestCase):
             data.partition([sample(0, "a", "train"), sample(1, "a", "test")])
         x = np.arange(128, dtype=np.float64)
         pair = np.stack([x, 2 * x + 1])
-        self.assertEqual(data.similar_pairs(pair), [[0, 1]])
+        self.assertEqual(list(data.similar_pairs(pair)), [(0, 1)])
 
     def test_cross_dataset_and_excluded_matches_remove_all_related_development_rows(self) -> None:
         rows = [
@@ -70,25 +69,6 @@ class Cohorts(unittest.TestCase):
         keep = data.isolate(rows, list(range(5)), [(1, 2)])
         self.assertEqual(keep, [rows[0], rows[4]])
         self.assertEqual(rows[0].cluster, rows[3].cluster)
-
-    def test_verified_acquisition_cleans_up_mismatches_and_reuses_valid_file(self) -> None:
-        payload = b"synthetic"
-        release = data.Release(0, "sample.zip", len(payload), sha256(payload).hexdigest())
-        with TemporaryDirectory() as directory:
-            root = artifact.private_directory(Path(directory))
-            for bad in [b"", b"incorrect", b"out of bounds"]:
-                with (
-                    patch("data.urlopen", return_value=BytesIO(bad)),
-                    self.assertRaises(ValueError),
-                ):
-                    release.fetch(root)
-                self.assertFalse(list(root.iterdir()))
-            with patch("data.urlopen", return_value=BytesIO(payload)) as request:
-                release.fetch(root)
-                release.fetch(root)
-                request.assert_called_once()
-            with self.assertRaises(ValueError):
-                artifact.private_directory(Path(__file__).parent)
 
     def test_foreground_is_the_union_of_both_sides(self) -> None:
         mask = np.ones((512, 512, 3), dtype=np.uint8)

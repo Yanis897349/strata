@@ -2,14 +2,12 @@
 
 import csv
 from collections import Counter
-from collections.abc import Hashable, Iterator, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from io import BytesIO, TextIOWrapper
 from pathlib import Path, PurePosixPath
-from tempfile import NamedTemporaryFile
 from typing import TypedDict, cast, get_args
-from urllib.request import urlopen
 from zipfile import ZipFile
 
 import numpy as np
@@ -17,6 +15,7 @@ import tifffile
 from numpy.typing import NDArray
 
 import preprocess
+from acquire import Archive
 from contract import CONTRACT, Partition, Split, Task
 from errors import PipelineError, Reason
 
@@ -42,36 +41,16 @@ def split_name(name: str) -> Split:
 
 @dataclass(frozen=True)
 class Release:
+    """The original Zenodo record identity is part of the quality v1 run signature."""
+
     record: int
     name: str
     size: int
     sha256: str
 
-    def check(self, path: Path) -> None:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != self.size:
-            raise PipelineError(Reason.ARCHIVE_LENGTH)
-        with path.open("rb") as stream:
-            if file_digest(stream, "sha256").hexdigest() != self.sha256:
-                raise PipelineError(Reason.ARCHIVE_DIGEST)
-
-    def fetch(self, root: Path) -> None:
-        path = root / self.name
-        if path.exists(follow_symlinks=False):
-            self.check(path)
-            return
+    def archive(self) -> Archive:
         url = f"https://zenodo.org/api/records/{self.record}/files/{self.name}/content"
-        with (
-            urlopen(url, timeout=120) as response,
-            NamedTemporaryFile(dir=root, suffix=".zip.part", delete_on_close=False) as output,
-        ):
-            while chunk := response.read(1 << 20):
-                if output.tell() + len(chunk) > self.size:
-                    raise PipelineError(Reason.EXCESS_DOWNLOAD)
-                output.write(chunk)
-            output.close()
-            part = Path(output.name)
-            self.check(part)
-            path.hardlink_to(part)
+        return Archive(self.name, url, self.size, self.sha256)
 
 
 RELEASES: dict[Task, Release] = {
@@ -169,7 +148,7 @@ def partition(samples: list[Sample]) -> list[Sample]:
 def index(root: Path, task: Task) -> list[Sample]:
     release = RELEASES[task]
     path = root / release.name
-    release.check(path)
+    release.archive().check(path)
     with ZipFile(path) as archive:
         rows = list(rotation(archive) if task == "rotation" else inspiration(archive))
         if len(rows) != {"rotation": 648, "inspiration": 223}[task] or sum(
@@ -204,24 +183,37 @@ def counts(rows: list[Sample]) -> Counts:
     }
 
 
-def similar_pairs(thumb: NDArray[np.float64]) -> list[list[int]]:
-    """Group highly correlated 64-square rasters across both acquisition sets."""
-    x = thumb.astype(np.float64)
-    x -= x.mean(1, keepdims=True)
-    norm = np.linalg.norm(x, axis=1, keepdims=True)
-    if not np.all(norm > 0):
+def similar_pairs(
+    thumbs: NDArray[np.float32 | np.float64], *, allow_flat: bool = False
+) -> Iterator[tuple[int, int]]:
+    """Enumerate the upper triangle in bounded blocks instead of an N by N allocation."""
+    if thumbs.ndim != 2 or not thumbs.size:
         raise PipelineError(Reason.INVALID_FINGERPRINT)
-    x /= norm
-    return [[int(i), int(j)] for i, j in np.argwhere(np.triu(x @ x.T > 0.99, k=1))]
+    vectors = thumbs.astype(np.float64)
+    vectors -= vectors.mean(1, keepdims=True)
+    norm = np.linalg.norm(vectors, axis=1, keepdims=True)
+    if not np.isfinite(norm).all() or (not allow_flat and (norm == 0).any()):
+        raise PipelineError(Reason.INVALID_FINGERPRINT)
+    # A flat image is screened out before inference. It still counts in the
+    # test denominator and can link to another image by subject or exact hash.
+    vectors /= np.where(norm > 0, norm, 1)
+    block = 2048
+    for i in range(0, len(vectors), block):
+        for j in range(i, len(vectors), block):
+            hits = vectors[i : i + block] @ vectors[j : j + block].T > 0.99
+            for x, y in np.argwhere(np.triu(hits, 1) if i == j else hits):
+                yield i + int(x), j + int(y)
 
 
-def isolate(
-    samples: list[Sample], hashes: Sequence[Hashable], matches: Sequence[Sequence[int]]
-) -> list[Sample]:
-    """Union patients within a release and matching images across both releases."""
-    if len(samples) != len(hashes):
+def connected(
+    subjects: Sequence[Hashable],
+    identities: Sequence[Hashable],
+    matches: Iterable[Sequence[int]] = (),
+) -> list[int]:
+    """Link rows transitively by either key and by any additional image matches."""
+    if len(subjects) != len(identities):
         raise PipelineError(Reason.INCOMPLETE_AUDIT)
-    parents = list(range(len(samples)))
+    parents = list(range(len(subjects)))
 
     def find(i: int) -> int:
         while parents[i] != i:
@@ -229,17 +221,26 @@ def isolate(
             i = parents[i]
         return i
 
-    for keys in ([(s.task, s.patient) for s in samples], hashes):
+    for keys in (subjects, identities):
         first: dict[Hashable, int] = {}
         for i, key in enumerate(keys):
             parents[find(i)] = find(first.setdefault(key, i))
     for i, j in matches:
+        if not (0 <= i < len(parents) and 0 <= j < len(parents)):
+            raise PipelineError(Reason.INCOMPLETE_AUDIT)
         parents[find(i)] = find(j)
+    return [find(i) for i in range(len(subjects))]
 
+
+def isolate(
+    samples: list[Sample], hashes: Sequence[Hashable], matches: Sequence[Sequence[int]]
+) -> list[Sample]:
+    """Union patients within a release and matching images across both releases."""
+    groups = connected([(s.task, s.patient) for s in samples], hashes, matches)
     priority = {"train": 0, "validation": 1, "test": 2, "excluded": 2}
     highest: dict[int, int] = {}
     for i, s in enumerate(samples):
-        s.cluster = find(i)
+        s.cluster = groups[i]
         highest[s.cluster] = max(highest.get(s.cluster, 0), priority[s.split])
     frequency = Counter((s.task, digest) for s, digest in zip(samples, hashes, strict=True))
     # Keep each official test denominator. Discard lower-priority development
@@ -267,33 +268,62 @@ class Audit:
     cross_matches: int
     train_test_pairs: int
     excluded_pairs: int
+    profile_exclusions: int = 0
+
+
+def originals(root: Path) -> Iterator[tuple[Sample, bytes]]:
+    for task, release in RELEASES.items():
+        cohort = index(root, task)
+        with ZipFile(root / release.name) as archive:
+            for sample in cohort:
+                yield sample, archive.read(sample.member)
 
 
 def audit(root: Path) -> Audit:
+    """Exclude the rejected STRAIGHT training subject from both development pipelines."""
+    rejected: str | None = None
     samples: list[Sample] = []
     thumb: list[NDArray[np.float64]] = []
     hashes: list[bytes] = []
-    for task, release in RELEASES.items():
-        cohort = index(root, task)
-        samples.extend(cohort)
-        with ZipFile(root / release.name) as archive:
-            for s in cohort:
-                image = preprocess.decode(archive.read(s.member), s.split)
-                preprocess.check_contrast(image)
-                hashes.append(sha256(image.tobytes()).digest())
-                block = CONTRACT.side // THUMB_SIDE
-                thumb.append(
-                    image.reshape(THUMB_SIDE, block, THUMB_SIDE, block).mean((1, 3)).ravel()
-                )
-    matches = similar_pairs(np.stack(thumb))
+    for sample, blob in originals(root):
+        try:
+            image = preprocess.decode(blob, sample.split)
+        except PipelineError as error:
+            # Only the one known training profile may be omitted. A different
+            # presentation failure or any failed validation/test image stops the audit.
+            if (
+                error.reason is not Reason.PNG_PROFILE
+                or (sample.task, sample.split) != ("rotation", "train")
+                or rejected is not None
+            ):
+                raise
+            rejected = sample.patient
+            continue
+        preprocess.check_contrast(image)
+        samples.append(sample)
+        hashes.append(sha256(image.tobytes()).digest())
+        block = CONTRACT.side // THUMB_SIDE
+        thumb.append(image.reshape(THUMB_SIDE, block, THUMB_SIDE, block).mean((1, 3)).ravel())
+    if not samples:
+        raise PipelineError(Reason.EMPTY_PARTITION)
+    matches = list(similar_pairs(np.stack(thumb)))
     cross = [
         (samples[i].split, samples[j].split)
         for i, j in matches
         if samples[i].task != samples[j].task
     ]
     rows = isolate(samples, hashes, matches)
+    # Keep the other accepted rasters in the overlap search. Exclude only
+    # after computing the full transitive closure. Never shrink a test split.
+    excluded = {
+        row.cluster for row in samples if row.task == "rotation" and row.patient == rejected
+    }
+    if any(row.cluster in excluded and row.split != "train" for row in rows):
+        raise PipelineError(Reason.INVALID_PARTITIONS)
+    kept = [row for row in rows if row.cluster not in excluded]
     return Audit(
-        cohorts={task: [s for s in rows if s.task == task] for task in RELEASES},
+        profile_exclusions=int(rejected is not None) + len(rows) - len(kept),
+        cohorts={task: [s for s in kept if s.task == task] for task in RELEASES},
         cross_matches=len(cross),
         train_test_pairs=sum(set(pair) == {"train", "test"} for pair in cross),
         excluded_pairs=sum("excluded" in pair for pair in cross),

@@ -3,7 +3,9 @@
 **Research only, adult upright PA chest radiographs.** Two separate checks
 estimate low inspiration and sagittal rotation. They cannot determine
 diagnostic adequacy, recommend a repeat exposure or detect disease.
-The user supplies the projection, population and orientation by confirmation.
+The [view screen](view-v1.md) must first suggest PA. The user still confirms
+projection, population, posture and orientation. The results below describe
+the estimators on their original cohorts, independently of this new screen.
 See [supported inputs](viewer.md#image-quality) and [reproduction steps](models.md).
 
 ## Cohort audit
@@ -29,7 +31,8 @@ Disease labels and artificial blur would not establish these target conditions.
 - STRAIGHT contains 648 images from 538 subjects. The provider excluded
   25 additional images of test participants. They contribute only to
   overlap detection. One training PNG had identical RGB channels and fully
-  opaque alpha. We collapsed it losslessly to grayscale.
+  opaque alpha. We collapsed it losslessly to grayscale. These counts
+  and results describe the original run.
 - The [audit](../training/data.py) connects subject IDs within each release,
   identical 512-square input rasters and pairs with Pearson correlation above
   0.99 on 64-square block means. It takes the transitive closure across both
@@ -41,6 +44,20 @@ Disease labels and artificial blur would not establish these target conditions.
   then training. Remove repeated identical development rasters within each
   task to avoid weighting duplicates or choosing between conflicting labels.
   Test repeats stay in the denominator and share a bootstrap group.
+
+The current presentation rule rejects a STRAIGHT training PNG with an
+unsupported text profile. The audit still checks the participant's other
+image for overlap, then excludes the linked training group. This leaves
+384 rotation training images from 326 subjects in 326 groups, including
+251 positives. The 73 cross-collection matches, validation and test counts
+and all inspiration counts are unchanged.
+
+We repeated both 80-epoch fits offline with that exclusion. The inspiration
+history, checkpoint and validation results matched the original. Rotation
+selected epoch 56 and produced a different checkpoint and export. Its
+geometric cutoff stayed at 0.20. The release verifier rejected the new
+candidate. We left it uninstalled and did not repeat held-out evaluation.
+The results below belong to the original release.
 
 The units are images. The releases do not establish distinct study counts
 or a shared person identifier across collections. Correlation can miss related

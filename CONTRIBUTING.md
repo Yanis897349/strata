@@ -47,8 +47,12 @@ Check that **Fit** keeps the grayscale changes and **Reset** undoes them.
 Cancel the file picker and verify that the image stays visible. Drop an empty
 temporary file. The error should replace the image without showing a path.
 Press `Q` on **Test pattern** and verify that analysis is unsupported.
-With a generated 8-bit grayscale PNG, check that analysis waits for confirmation,
-closing a pending check cancels it and choosing another file clears the result.
+With a generated 8-bit grayscale PNG, verify that `Q` starts local view screening
+and that missing models and uncertain views produce no measurements. Use the
+generated [viewer tests](src/viewer/tests/quality.rs) for likely PA, AP, lateral,
+other images, confirmation, cancellation and replacement during either stage.
+With both pinned models installed, use the [simulation](docs/models.md#exercise-confirmation-without-a-study)
+to exercise the confirmation step and the second model together.
 Use only generated files for picker and drop checks. On Wayland, check the
 title bar, move and resize gestures with a compositor that expects the app
 to draw the window controls.
@@ -75,7 +79,7 @@ Use this guide for procedures, [coding](docs/coding.md) for implementation
 and review decisions, the [viewer guide](docs/viewer.md) for controls
 and supported inputs, [architecture](docs/architecture.md) for design
 constraints, [model development](docs/models.md) for experiments,
-the [model card](docs/quality-v1.md) for measured evidence and
+the [view](docs/view-v1.md) and [quality](docs/quality-v1.md) cards for measured evidence and
 [AGENTS.md](AGENTS.md) for agent-specific instructions.
 
 Edit the existing guide when a decision changes. Add a page for a distinct

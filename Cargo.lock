@@ -5149,6 +5149,7 @@ name = "strata-core"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "png",
  "rten",
  "serde",

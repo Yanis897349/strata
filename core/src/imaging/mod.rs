@@ -7,8 +7,6 @@ mod window;
 pub use window::{Curve, Display, WindowLevel};
 
 use std::{
-    fs::{self, File},
-    io::Read,
     path::Path,
     sync::{
         LazyLock,
@@ -16,6 +14,7 @@ use std::{
     },
 };
 
+use crate::file::{self, BLOCK};
 use image::RgbaImage;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -44,7 +43,6 @@ pub fn rules_digest() -> [u8; 32] {
     Sha256::digest(SPEC.as_bytes()).into()
 }
 
-const BLOCK: usize = 64 * 1024;
 pub const BINS: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,27 +109,14 @@ fn row_aspect(vertical: f64, horizontal: f64) -> Result<f64> {
 /// Returns [`Error::Read`] for non-regular files, I/O failures or a changed
 /// length, [`Error::TooLarge`] above the byte limit, or a [`decode`] error.
 pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Radiograph> {
-    check_cancel(cancel)?;
-    // Reject directories and special files (including FIFOs) before opening.
-    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return Err(Error::Read);
-    }
-    let mut file = File::open(path).map_err(|_| Error::Read)?;
-    let meta = file.metadata().map_err(|_| Error::Read)?;
-    if !meta.is_file() {
-        return Err(Error::Read);
-    }
-    if meta.len() > IMAGE_RULES.max_bytes {
-        return Err(Error::TooLarge);
-    }
-    let mut bytes = vec![0; meta.len() as usize];
-    for block in bytes.chunks_mut(BLOCK) {
-        check_cancel(cancel)?;
-        file.read_exact(block).map_err(|_| Error::Read)?;
-    }
-    if file.read(&mut [0]).map_err(|_| Error::Read)? != 0 {
-        return Err(Error::Read);
-    }
+    let bytes =
+        file::read(path, file::Links::Follow, IMAGE_RULES.max_bytes, cancel).map_err(|error| {
+            match error {
+                file::Error::TooLarge => Error::TooLarge,
+                file::Error::Cancelled => Error::Cancelled,
+                file::Error::Missing | file::Error::Invalid | file::Error::Read => Error::Read,
+            }
+        })?;
     decode(&bytes, cancel)
 }
 

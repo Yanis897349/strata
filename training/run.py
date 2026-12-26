@@ -1,4 +1,4 @@
-"""Reproduce Strata's quality checks in a private directory outside the checkout."""
+"""Reproduce Strata's models in a private directory outside the checkout."""
 
 import argparse
 import json
@@ -10,11 +10,12 @@ from typing import TYPE_CHECKING, Literal, NoReturn
 from errors import PipelineError, Reason
 
 if TYPE_CHECKING:
+    import fit
     from contract import Task
 
 
 Operation = Literal[
-    "fetch", "audit", "fit", "freeze", "verify", "stress", "evaluate", "bench", "install"
+    "fetch", "audit", "fit", "freeze", "verify", "stress", "evaluate", "bench", "install", "view"
 ]
 
 
@@ -23,6 +24,8 @@ class Arguments(argparse.Namespace):
     command: Operation
     hint: str
     task: Task  # Only populated for the fit subcommand.
+    stage: Literal["fetch", "audit", "fit", "freeze", "verify", "evaluate", "bench", "install"]
+    side: int
 
 
 def execute(args: Arguments) -> object:
@@ -34,25 +37,28 @@ def execute(args: Arguments) -> object:
 
 
 def command(root: Path, args: Arguments) -> object:
+    if args.command == "view":
+        return view_command(root, args)
     if args.command == "install":
         from artifact import install
         from contract import CONTRACT
 
-        install(root / CONTRACT.filename, Path.home() / ".strata/models")
+        install(root / CONTRACT.export.filename, Path.home() / ".strata/models", CONTRACT.export)
         return "Installed the pinned quality v1 model."
 
     import data
 
     if args.command == "fetch":
         for task, dataset in data.RELEASES.items():
-            dataset.fetch(root)
+            dataset.archive().fetch(root)
             print(f"Verified the {task} archive.", flush=True)
     elif args.command == "audit":
         audit = data.audit(root)
         print(
             f"Cross-collection matches: {audit.cross_matches}, including "
             f"{audit.train_test_pairs} train/test pairs and "
-            f"{audit.excluded_pairs} provider-excluded pairs."
+            f"{audit.excluded_pairs} provider-excluded pairs. "
+            f"Training images excluded by profile: {audit.profile_exclusions}."
         )
         return {task: data.summary(rows) for task, rows in audit.cohorts.items()}
     elif args.command == "fit":
@@ -60,12 +66,7 @@ def command(root: Path, args: Arguments) -> object:
 
         def report(update: data.Summary | fit.CheckpointProgress) -> None:
             if isinstance(update, fit.CheckpointProgress):
-                print(
-                    f"Epoch {update.epoch} of {update.epochs}  loss {update.loss:.4f}"
-                    f"  validation {update.validation:.4f}  best {update.best:.4f}"
-                    f"  {update.seconds:.1f}s",
-                    flush=True,
-                )
+                progress(update)
             else:
                 print(args.task, update, flush=True)
 
@@ -82,6 +83,54 @@ def command(root: Path, args: Arguments) -> object:
     return None
 
 
+def progress(update: fit.CheckpointProgress) -> None:
+    print(
+        f"Epoch {update.epoch} of {update.epochs}  loss {update.loss:.4f}"
+        f"  validation {update.validation:.4f}  best {update.best:.4f}"
+        f"  {update.seconds:.1f}s",
+        flush=True,
+    )
+
+
+def view_command(root: Path, args: Arguments) -> object:
+    from view import contract
+
+    if args.stage == "install":
+        from artifact import install
+
+        pin = contract.load()
+        install(root / pin.export.filename, Path.home() / ".strata/models", pin.export)
+        return "Installed the pinned view v1 model."
+    if args.stage == "fetch":
+        import data
+        from view import sources
+
+        for archive in sources.ARCHIVES:
+            archive.fetch(root)
+            print(f"Verified {archive.name}.", flush=True)
+        for dataset in data.RELEASES.values():
+            dataset.archive().fetch(root)
+        return "Verified view sources and PA transfer archives."
+    if args.stage == "audit":
+        from view import cohort
+
+        report = cohort.prepare(root, progress=lambda n: print(f"Audited {n} images.", flush=True))
+        return {"counts": report["counts"], "removed": report["removed"]}
+    if args.stage == "fit":
+        from view import fitting
+
+        return fitting.train(root, args.side, report=progress)
+    if args.stage == "freeze":
+        from view import publish
+
+        return publish.freeze(root)
+    from view import testing
+
+    return testing.run(
+        root, args.stage, progress=lambda n: print(f"Compared {n} images.", flush=True)
+    )
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse includes offending arguments, which can be private paths.
@@ -91,6 +140,7 @@ class Parser(argparse.ArgumentParser):
 
 def arguments() -> Arguments:
     from contract import TASKS
+    from view.contract import SIDES
 
     parser = Parser(prog="training/run.py", description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="private experiment directory")
@@ -147,6 +197,22 @@ def arguments() -> Arguments:
         "install the reviewed export for this user",
         "Check the pinned export and any existing installation.",
     )
+    view = add(
+        "view",
+        "develop or install the chest projection screen",
+        "Check the private view run, pinned sources, environment and parity probe.",
+    )
+    stages = view.add_subparsers(dest="stage", required=True)
+    stages.add_parser("fetch", help="download the pinned public research files")
+    stages.add_parser("audit", help="build disjoint private partitions")
+    stages.add_parser("fit", help="train or resume one resolution").add_argument(
+        "side", type=int, choices=SIDES
+    )
+    stages.add_parser("freeze", help="select, calibrate and export once")
+    stages.add_parser("verify", help="check parity and generated stress patterns")
+    stages.add_parser("evaluate", help="compare each held-out image once")
+    stages.add_parser("bench", help="time the PyTorch reference on a generated image")
+    stages.add_parser("install", help="install the reviewed view graph locally")
     return parser.parse_args(namespace=Arguments())
 
 

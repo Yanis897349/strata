@@ -39,6 +39,7 @@ from network import (
 SOURCES = (
     "errors.py",
     "artifact.py",
+    "acquire.py",
     "contract.py",
     SPEC.name,
     IMAGE_RULES_FILE,
@@ -97,7 +98,7 @@ def development(root: Path, task: Task, rows: list[data.Sample]) -> Tensors:
             image = torch.from_numpy(preprocess.normalize(pixels))[None, None]
             images.append(field(image, task)[0])
             if task == "rotation":
-                targets.append(torch.tensor(sample.landmarks) - OFFSET)
+                targets.append(torch.tensor(sample.landmarks, dtype=torch.float32) - OFFSET)
             else:
                 targets.append(mask_target(data.masks(archive, sample)))
     return torch.stack(images), torch.stack(targets)
@@ -126,11 +127,8 @@ def releases() -> dict[Task, dict[str, object]]:
     return {k: asdict(v) for k, v in data.RELEASES.items()}
 
 
-def environment() -> dict[str, str]:
-    if sys.version_info[:2] != (3, 14):
-        raise PipelineError(Reason.PYTHON_VERSION)
-    requirements = Path(__file__).with_name("requirements.txt").read_text().splitlines()
-    for pin in requirements:
+def check_versions(requirements: Path) -> None:
+    for pin in requirements.read_text().splitlines():
         name, required = pin.split("==")
         installed = version(name)
         # The official Linux CPU wheel adds this local tag. Retain the full
@@ -139,6 +137,12 @@ def environment() -> dict[str, str]:
             installed = installed.removesuffix("+cpu")
         if installed != required:
             raise PipelineError(Reason.DEPENDENCY_VERSION)
+
+
+def environment() -> dict[str, str]:
+    if sys.version_info[:2] != (3, 14):
+        raise PipelineError(Reason.PYTHON_VERSION)
+    check_versions(Path(__file__).with_name("requirements.txt"))
     return {
         "python": platform.python_version(),
         "torch": str(torch.__version__),
@@ -176,7 +180,7 @@ def checked_history(
     return history, selected
 
 
-def checked_weights(model: Masks | Landmarks, weights: object, reason: Reason) -> Weights:
+def checked_weights(model: torch.nn.Module, weights: object, reason: Reason) -> Weights:
     """PyTorch accepts implicit dtype conversion when loading a state dictionary."""
     expected = model.state_dict()
     if not isinstance(weights, dict) or weights.keys() != expected.keys():
@@ -205,6 +209,116 @@ def train(
     *,
     on_checkpoint: Callable[[CheckpointProgress], None] | None = None,
 ) -> tuple[Weights, int, History]:
+    for images, targets in (training, validation):
+        if images.ndim != 4 or images.shape[1] != 1:
+            raise PipelineError(Reason.INVALID_COHORT)
+        expected = (
+            (3,) if model.task == "rotation" else (2, images.size(2) // 2, images.size(3) // 2)
+        )
+        if targets.shape[1:] != expected:
+            raise PipelineError(Reason.INVALID_COHORT)
+
+    def criterion(output: Tensor, target: Tensor) -> Tensor:
+        return loss(output, target, model.task)
+
+    def metric(output: Tensor, target: Tensor) -> Tensor:
+        if model.task == "rotation":
+            return (positions(output) - target).abs().mean()
+        return criterion(output, target)
+
+    return optimize(
+        model,
+        config,
+        training,
+        validation,
+        resume,
+        signature,
+        transform=lambda x, y: augment(x, y, model.task),
+        criterion=criterion,
+        metric=metric,
+        on_checkpoint=on_checkpoint,
+    )
+
+
+def _restore_optimizer(
+    optimizer: torch.optim.AdamW,
+    schedule: torch.optim.lr_scheduler.CosineAnnealingLR,
+    saved: object,
+    saved_schedule: object,
+    epochs: int,
+    batches: int,
+) -> None:
+    # Replay only the LR schedule. With no gradients AdamW leaves parameters
+    # untouched. Check the saved settings before PyTorch can overwrite them.
+    optimizer.zero_grad(set_to_none=True)
+    for _ in range(epochs):
+        optimizer.step()
+        schedule.step()
+    if not isinstance(saved, dict) or not isinstance(saved_schedule, dict):
+        raise PipelineError(Reason.INVALID_RESUME)
+    expected = optimizer.state_dict()["param_groups"]
+    try:
+        same_schedule = artifact.digest(saved_schedule) == artifact.digest(schedule.state_dict())
+        same_groups = artifact.digest(saved.get("param_groups")) == artifact.digest(expected)
+    except (ValueError, TypeError) as error:
+        raise PipelineError(Reason.INVALID_RESUME) from error
+    if not same_schedule or not same_groups:
+        raise PipelineError(Reason.INVALID_RESUME)
+    buffers = saved.get("state")
+    params = optimizer.param_groups[0]["params"]
+    if not isinstance(buffers, dict) or buffers.keys() != set(range(len(params))):
+        raise PipelineError(Reason.INVALID_RESUME)
+    for index, param in enumerate(params):
+        moments = buffers[index]
+        if not isinstance(moments, dict) or moments.keys() != {"step", "exp_avg", "exp_avg_sq"}:
+            raise PipelineError(Reason.INVALID_RESUME)
+        step = moments["step"]
+        if (
+            not isinstance(step, Tensor)
+            or step.ndim != 0
+            or step.dtype != torch.float32
+            or step.item() != epochs * batches
+        ):
+            raise PipelineError(Reason.INVALID_RESUME)
+        for name in ("exp_avg", "exp_avg_sq"):
+            t = moments[name]
+            if (
+                not isinstance(t, Tensor)
+                or t.shape != param.shape
+                or t.dtype != param.dtype
+                or not torch.isfinite(t).all()
+                or (name == "exp_avg_sq" and (t < 0).any())
+            ):
+                raise PipelineError(Reason.INVALID_RESUME)
+    optimizer.load_state_dict(saved)
+
+
+def optimize(
+    model: torch.nn.Module,
+    config: Config,
+    training: Tensors,
+    validation: Tensors,
+    resume: Path,
+    signature: str,
+    *,
+    transform: Callable[[Tensor, Tensor], Tensors],
+    criterion: Callable[[Tensor, Tensor], Tensor],
+    metric: Callable[[Tensor, Tensor], Tensor],
+    on_checkpoint: Callable[[CheckpointProgress], None] | None = None,
+) -> tuple[Weights, int, History]:
+    """One replayable CPU optimizer and checkpoint policy for both graphs."""
+    for inputs, labels in (training, validation):
+        if (
+            inputs.ndim == 0
+            or labels.ndim == 0
+            or not len(inputs)
+            or len(inputs) != len(labels)
+            or inputs.dtype != torch.float32
+            or labels.dtype != torch.float32
+            or inputs.device.type != "cpu"
+            or labels.device.type != "cpu"
+        ):
+            raise PipelineError(Reason.INVALID_COHORT)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
     )
@@ -226,30 +340,37 @@ def train(
         history, selected = checked_history(
             state.get("history"), state.get("epoch"), config.epochs, Reason.INVALID_RESUME
         )
-        saved_schedule = state.get("schedule")
+        rng = state.get("rng")
         if (
-            not isinstance(saved_schedule, dict)
-            or type(saved_schedule.get("last_epoch")) is not int
-            or saved_schedule["last_epoch"] != len(history)
-            or saved_schedule.get("T_max") != config.epochs
-            or not isinstance(state.get("optimizer"), dict)
-            or not isinstance(state.get("rng"), Tensor)
+            not isinstance(rng, Tensor)
+            or rng.dtype != torch.uint8
+            or rng.shape != torch.get_rng_state().shape
         ):
             raise PipelineError(Reason.INVALID_RESUME)
         checkpoint = checked_weights(model, state.get("best"), Reason.INVALID_RESUME)
-        model.load_state_dict(checked_weights(model, state.get("model"), Reason.INVALID_RESUME))
-        optimizer.load_state_dict(state["optimizer"])
-        schedule.load_state_dict(saved_schedule)
-        torch.set_rng_state(state["rng"])
+        current = checked_weights(model, state.get("model"), Reason.INVALID_RESUME)
+        _restore_optimizer(
+            optimizer,
+            schedule,
+            state.get("optimizer"),
+            state.get("schedule"),
+            len(history),
+            math.ceil(len(train_x) / config.batch),
+        )
+        try:
+            torch.set_rng_state(rng)
+        except RuntimeError as error:
+            raise PipelineError(Reason.INVALID_RESUME) from error
+        model.load_state_dict(current)
         best = history[selected - 1][1]
     start = monotonic()
     for epoch in range(len(history), config.epochs):
         model.train()
         total = 0.0
         for idx in torch.split(torch.randperm(len(train_x)), config.batch):
-            x, y = augment(train_x[idx], train_y[idx], model.task)
+            x, y = transform(train_x[idx], train_y[idx])
             optimizer.zero_grad(set_to_none=True)
-            objective = loss(model(x), y, model.task)
+            objective = criterion(model(x), y)
             torch.autograd.backward(objective)
             optimizer.step()
             total += objective.item() * len(idx)
@@ -257,12 +378,7 @@ def train(
         model.eval()
         with torch.no_grad():
             pred = torch.cat([model(x) for x in torch.split(valid_x, config.batch)])
-            metric = (
-                (positions(pred) - valid_y).abs().mean()
-                if model.task == "rotation"
-                else loss(pred, valid_y, model.task)
-            )
-            value = metric.item()
+            value = metric(pred, valid_y).item()
         if not np.isfinite([total, value]).all():
             raise PipelineError(Reason.NONFINITE_TRAINING)
         if value < best:

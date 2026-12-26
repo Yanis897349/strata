@@ -36,9 +36,7 @@ pub(super) enum Command {
     Quality,
     CloseQuality,
     QualityDetails,
-    ConfirmQuality,
-    RetryQuality,
-    CancelQuality,
+    Analysis(assessment::Revision, assessment::Action),
     Shortcuts,
     ReduceMotion,
 }
@@ -248,7 +246,7 @@ impl Viewer {
                     cx.notify();
                 }
             }
-            ConfirmQuality | RetryQuality | CancelQuality => self.quality_action(*command, cx),
+            Analysis(revision, action) => self.quality_action(revision, action, cx),
             Quality | CloseQuality | Inspector => {
                 let dock = self.layout(window).dock;
                 if *command == CloseQuality && !dock.is_quality() {
@@ -263,7 +261,7 @@ impl Viewer {
                     self.inspector.visible = Some(dock != ui::Dock::Inspector);
                 }
                 if *command == Quality && !dock.is_quality() {
-                    study.quality_panel = Some(assessment::Panel::Summary);
+                    self.open_quality(cx);
                 } else {
                     study.quality_panel = None;
                     self.cancel_analysis();

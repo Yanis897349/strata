@@ -10,13 +10,64 @@ use std::{
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use strata_core::{
     imaging::{self, IMAGE_RULES},
-    quality::{self, Network},
+    quality::{self, Network, view},
 };
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
-fn load() -> Result<Network, &'static str> {
-    Network::installed(&CANCEL).map_err(|_| "Cannot load the pinned model")
+enum Engine {
+    Quality(Network),
+    View(view::Network),
+}
+
+impl Engine {
+    fn load(protocol: &[u8; 4]) -> Result<Self, &'static str> {
+        match protocol {
+            b"SQA3" => Network::installed(&CANCEL).map(Self::Quality),
+            b"SVW1" => view::Network::installed(&CANCEL).map(Self::View),
+            _ => return Err("Unsupported protocol version"),
+        }
+        .map_err(|_| "Cannot load the pinned model")
+    }
+
+    fn response(&self, image: &imaging::Radiograph) -> Result<Vec<u8>, &'static str> {
+        let tensor = match quality::prepare(image, &CANCEL) {
+            Ok(input) => input,
+            Err(quality::Error::LowContrast) if matches!(self, Self::View(_)) => {
+                return Ok(vec![0]);
+            }
+            Err(_) => return Err("Unsupported input"),
+        };
+        let mut response = Vec::new();
+        if matches!(self, Self::View(_)) {
+            response.push(1);
+        }
+        response.extend(tensor.digest());
+        match self {
+            Self::Quality(model) => {
+                let result = model
+                    .predict(&tensor, &CANCEL)
+                    .map_err(|_| "Inference failed")?;
+                let assessment = result.assessment();
+                for value in result.measurements() {
+                    response.extend(value.to_le_bytes());
+                }
+                for decision in [assessment.inspiration, assessment.rotation] {
+                    response.push(decision.map_or(255, |m| u8::from(m.flagged())));
+                }
+            }
+            Self::View(model) => {
+                let result = model
+                    .predict(&tensor, &CANCEL)
+                    .map_err(|_| "Inference failed")?;
+                for value in result.probabilities() {
+                    response.extend(value.to_le_bytes());
+                }
+                response.push(result.decision() as u8);
+            }
+        }
+        Ok(response)
+    }
 }
 
 // A redirected file also passes a terminal check. Only accept pipes on the
@@ -58,13 +109,14 @@ fn compare() -> Result<(), &'static str> {
     input
         .read_exact(&mut version)
         .map_err(|_| "Missing protocol version")?;
-    if &version != b"SQA3" {
-        return Err("Unsupported protocol version");
+    let model = Engine::load(&version)?;
+    let mut signature = quality::contract_digest().to_vec();
+    signature.extend(imaging::rules_digest());
+    if matches!(model, Engine::View(_)) {
+        signature.extend(view::contract_digest());
     }
-    let model = load()?;
     output
-        .write_all(&quality::contract_digest())
-        .and_then(|_| output.write_all(&imaging::rules_digest()))
+        .write_all(&signature)
         .and_then(|_| output.flush())
         .map_err(|_| "Closed pipe")?;
     loop {
@@ -84,18 +136,7 @@ fn compare() -> Result<(), &'static str> {
             .read_exact(&mut bytes)
             .map_err(|_| "Incomplete file")?;
         let image = imaging::decode(&bytes, &CANCEL).map_err(|_| "Decode failed")?;
-        let tensor = quality::prepare(&image, &CANCEL).map_err(|_| "Unsupported input")?;
-        let result = model
-            .predict(&tensor, &CANCEL)
-            .map_err(|_| "Inference failed")?;
-        let assessment = result.assessment();
-        let mut response = tensor.digest().to_vec();
-        for value in result.measurements() {
-            response.extend(value.to_le_bytes());
-        }
-        for decision in [assessment.inspiration, assessment.rotation] {
-            response.push(decision.map_or(255, |m| u8::from(m.flagged())));
-        }
+        let response = model.response(&image)?;
         output
             .write_all(&response)
             .and_then(|_| output.flush())
@@ -131,16 +172,26 @@ fn odd_sized_pattern_matches_the_reference_tensor() {
     assert_eq!(digest, fixture.tensor_sha256);
 }
 
-fn benchmark() -> Result<(), &'static str> {
+fn benchmark(protocol: &[u8; 4]) -> Result<(), &'static str> {
     let image = pattern(2788, 2446)?;
     let start = Instant::now();
-    let model = load()?;
+    let model = Engine::load(protocol)?;
     let predict = || {
         let input = quality::prepare(&image, &CANCEL).map_err(|_| "Input failed")?;
-        let scores = model
-            .predict(&input, &CANCEL)
-            .map_err(|_| "Inference failed")?;
-        black_box(scores.assessment());
+        match &model {
+            Engine::Quality(net) => {
+                let scores = net
+                    .predict(&input, &CANCEL)
+                    .map_err(|_| "Inference failed")?;
+                black_box(scores.assessment());
+            }
+            Engine::View(net) => {
+                let scores = net
+                    .predict(&input, &CANCEL)
+                    .map_err(|_| "Inference failed")?;
+                black_box(scores.decision());
+            }
+        }
         Ok::<(), &'static str>(())
     };
     predict()?;
@@ -163,8 +214,9 @@ fn main() -> ExitCode {
     let command = std::env::args_os().nth(1);
     let result = match command.as_ref().and_then(|arg| arg.to_str()) {
         Some("compare") => compare(),
-        Some("bench") => benchmark(),
-        _ => Err("Expected bench or compare"),
+        Some("bench") => benchmark(b"SQA3"),
+        Some("bench-view") => benchmark(b"SVW1"),
+        _ => Err("Expected bench, bench-view or compare"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -36,11 +36,16 @@ class Verification:
 
 
 @dataclass(frozen=True, slots=True)
-class Contract:
+class Export:
     source_sha256: bytes
     filename: str
     sha256: str
     max_model_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class Contract:
+    export: Export
     side: int
     max_aspect: tuple[int, int]
     min_stddev: int
@@ -119,7 +124,7 @@ def _fraction(value: object) -> float:
     return float(value)
 
 
-def _fp32(value: float) -> float:
+def fp32(value: float) -> float:
     # Installation uses only the standard library. Decisions use FP32 in both runtimes.
     return float(struct.unpack("f", struct.pack("f", value))[0])
 
@@ -128,36 +133,40 @@ def _bounds(value: object) -> tuple[float, float]:
     if not isinstance(value, list) or len(value) != 2:
         raise PipelineError(Reason.INVALID_CONTRACT)
     lo, hi = map(_fraction, value)
-    if not 0 < _fp32(lo) < _fp32(hi):
+    if not 0 < fp32(lo) < fp32(hi):
         raise PipelineError(Reason.INVALID_CONTRACT)
     return lo, hi
 
 
-def load() -> Contract:
-    source = SPEC.read_bytes()
+def read_spec(path: Path) -> tuple[Export, dict[str, object]]:
+    """Parse the common export identity using only the standard library."""
+    source = path.read_bytes()
     fields = json_object(source, Reason.INVALID_CONTRACT)
     filename = fields.pop("filename", None)
+    if not isinstance(filename, str) or filename != path.with_suffix(".onnx").name:
+        raise PipelineError(Reason.INVALID_CONTRACT)
+    return Export(
+        source_sha256=sha256(source).digest(),
+        filename=filename,
+        sha256=checked_digest(fields.pop("sha256", None)),
+        max_model_bytes=_positive(fields.pop("max_model_bytes", None), 64 * 1024**2),
+    ), fields
+
+
+def load() -> Contract:
+    export, fields = read_spec(SPEC)
     aspect = fields.pop("max_aspect", None)
     rules = fields.pop("verification", None)
-    if (
-        not isinstance(filename, str)
-        or not re.fullmatch(r"[a-zA-Z0-9_-]+\.onnx", filename)
-        or not isinstance(aspect, list)
-        or len(aspect) != 2
-        or not isinstance(rules, dict)
-    ):
+    if not isinstance(aspect, list) or len(aspect) != 2 or not isinstance(rules, dict):
         raise PipelineError(Reason.INVALID_CONTRACT)
     major, minor = (_positive(x, 2**32 - 1) for x in aspect)
     side = _positive(fields.pop("side", None), 4096)
     cutoff = _fraction(fields.pop("rotation_cutoff", None))
     tolerance = _fraction(rules.pop("absolute_tolerance", None))
-    if major < minor or side % 64 or not 0 < _fp32(cutoff) < 1 or tolerance >= 1:
+    if major < minor or side % 64 or not 0 < fp32(cutoff) < 1 or tolerance >= 1:
         raise PipelineError(Reason.INVALID_CONTRACT)
     contract = Contract(
-        source_sha256=sha256(source).digest(),
-        filename=filename,
-        sha256=checked_digest(fields.pop("sha256", None)),
-        max_model_bytes=_positive(fields.pop("max_model_bytes", None), 64 * 1024**2),
+        export=export,
         side=side,
         max_aspect=(major, minor),
         min_stddev=_positive(fields.pop("min_stddev", None), 127),

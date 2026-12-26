@@ -34,18 +34,18 @@ def check_scores(labels: Labels, scores: Scores) -> None:
 def cutoff(labels: Labels, scores: Scores) -> float:
     """Maximize validation balanced accuracy. Prefer the most balanced error rates."""
     check_scores(labels, scores)
-    values = np.unique(scores)
+    values, rank = np.unique(scores, return_inverse=True)
     if len(values) < 2 or not labels.any() or labels.all():
         raise PipelineError(Reason.NO_THRESHOLD)
     # A midpoint can round down to the lower score, which is positive under >=.
     low, high = values[:-1], values[1:]
     mid = low / 2 + high / 2
-    candidates = np.where(mid > low, mid, high)
-    predicted = scores >= candidates[:, None]
-    tp = predicted[:, labels].sum(1)
-    tn = (~predicted[:, ~labels]).sum(1)
-    # Cross multiply to avoid spurious tie breaks due to floating point.
+    candidates = np.where((low < mid) & (mid <= high), mid, high)
+    # Sweep distinct scores once. Tied examples cross the boundary together.
     p, n = labels.sum(), (~labels).sum()
+    tp = p - np.bincount(rank[labels], minlength=len(values)).cumsum()[:-1]
+    tn = np.bincount(rank[~labels], minlength=len(values)).cumsum()[:-1]
+    # Cross multiply to avoid spurious tie breaks due to floating point.
     best = np.lexsort((abs(tp * n - tn * p), -(tp * n + tn * p)))[0]
     return float(candidates[best])
 
@@ -53,16 +53,34 @@ def cutoff(labels: Labels, scores: Scores) -> float:
 def ridge(train: Pixels, labels: Labels, images: Pixels, *, border: bool) -> NDArray[np.float64]:
     """Compare whole-field and border-only 16x16 ridge classifiers on the same split."""
 
-    def features(x: Pixels) -> NDArray[np.float64]:
+    def grid(x: Pixels) -> NDArray[np.float64]:
         if x.dtype != np.uint8 or x.ndim != 3 or x.shape[1:] != INPUT_SHAPE[2:] or not x.size:
             raise PipelineError(Reason.EXPECTED_GRAYSCALE)
         block = CONTRACT.side // 16
-        grid = x.reshape(len(x), 16, block, 16, block).mean((2, 4))
+        return x.reshape(len(x), 16, block, 16, block).mean((2, 4))
+
+    return ridge_grid(grid(train), labels, grid(images), border=border)
+
+
+def ridge_grid(
+    train: NDArray[np.float64], labels: Labels, images: NDArray[np.float64], *, border: bool
+) -> NDArray[np.float64]:
+    """Fit on training grid means in gray levels, without using evaluation statistics."""
+
+    def features(grid: NDArray[np.float64]) -> NDArray[np.float64]:
+        if (
+            grid.ndim != 3
+            or grid.shape[1:] != (16, 16)
+            or grid.dtype != np.float64
+            or not grid.size
+            or not np.isfinite(grid).all()
+        ):
+            raise PipelineError(Reason.INVALID_CONTROL)
         if border:
             edge = np.ones((16, 16), bool)
             edge[1:-1, 1:-1] = False
             return grid[:, edge]
-        return grid.reshape(len(x), -1)
+        return grid.reshape(len(grid), -1)
 
     if not _valid_labels(labels) or labels.shape != train.shape[:1]:
         raise PipelineError(Reason.INVALID_CONTROL)

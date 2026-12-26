@@ -5,6 +5,26 @@ use image::{
 
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn user_selected_links_must_resolve_to_regular_images() {
+    let dir = tempfile::tempdir().expect("scratch");
+    let path = dir.path().join("image");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).expect("symlink");
+    assert_eq!(open(&link, &ACTIVE).err(), Some(Error::Read));
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&[0, 255], 2, 1, ExtendedColorType::L8)
+        .expect("PNG");
+    std::fs::write(&path, png).expect("image");
+    assert_eq!(
+        open(&link, &ACTIVE).expect("linked image").samples,
+        [0, 255]
+    );
+    assert_eq!(open(dir.path(), &ACTIVE).err(), Some(Error::Read));
+}
+
 #[test]
 fn rendered_exports_preserve_their_range_and_reject_color() {
     let mut png = Vec::new();

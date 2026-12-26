@@ -17,5 +17,6 @@
 //! ```
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 
+mod file;
 pub mod imaging;
 pub mod quality;

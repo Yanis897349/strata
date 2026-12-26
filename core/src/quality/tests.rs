@@ -1,6 +1,10 @@
 use super::*;
 use crate::imaging;
 use png::{BitDepth, ColorType, Encoder};
+use std::{
+    fs::{self, File},
+    path::Path,
+};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -42,12 +46,18 @@ fn rejects_display_only_formats_dimensions_and_low_contrast_before_loading() {
     let packed = generated(512, 512, BitDepth::One, &vec![0xf0; 512 * 64]);
     assert_eq!(packed.bits(), 8);
     assert_eq!(assess(&packed, &ACTIVE), Err(Error::Unsupported));
+    assert_eq!(view::screen(&packed, &ACTIVE), Err(Error::Unsupported));
     let small = generated(511, 512, BitDepth::Eight, &vec![0; 511 * 512]);
     assert!(!supports(&small));
     let wide = generated(683, 512, BitDepth::Eight, &vec![0; 683 * 512]);
     assert!(!supports(&wide));
     let flat = generated(512, 512, BitDepth::Eight, &vec![125; 512 * 512]);
     assert_eq!(assess(&flat, &ACTIVE), Err(Error::LowContrast));
+    assert_eq!(view::screen(&flat, &ACTIVE), Err(Error::LowContrast));
+    assert_eq!(
+        view::screen(&flat, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    );
     let deep = generated(512, 512, BitDepth::Sixteen, &vec![0; 512 * 512 * 2]);
     assert!(!supports(&deep));
     assert!(!supports(
@@ -95,36 +105,46 @@ fn png_density_is_checked_before_rounding_for_display() {
 #[test]
 fn loading_requires_a_regular_bounded_file_matching_the_reviewed_digest() {
     let dir = tempfile::tempdir().expect("test folder");
-    let path = dir.path().join("fixture");
-    let error = || Network::load(&path, &ACTIVE).err();
-    assert_eq!(
-        Network::load(Path::new("relative.onnx"), &ACTIVE).err(),
-        Some(Error::Incompatible)
-    );
-    assert_eq!(error(), Some(Error::Missing));
-    assert_eq!(
-        Network::load(dir.path(), &ACTIVE).err(),
-        Some(Error::Missing)
-    );
-    fs::write(&path, b"unknown model").expect("fixture");
-    assert_eq!(error(), Some(Error::Incompatible));
-    assert_eq!(
-        Network::load(&path, &AtomicBool::new(true)).err(),
-        Some(Error::Cancelled)
-    );
+    for export in [&CONTRACT.export, &view::CONTRACT.export] {
+        let path = dir.path().join(&export.filename);
+        let error = |file: &Path| export.read(file, &ACTIVE).err();
+        assert_eq!(error(Path::new("relative.onnx")), Some(Error::Incompatible));
+        assert_eq!(error(&path), Some(Error::Missing));
+        assert_eq!(error(dir.path()), Some(Error::Incompatible));
+        fs::write(&path, b"unknown model").expect("fixture");
+        assert_eq!(error(&path), Some(Error::Incompatible));
+        assert_eq!(
+            export.read(&path, &AtomicBool::new(true)).err(),
+            Some(Error::Cancelled)
+        );
+        File::create(&path)
+            .expect("sparse")
+            .set_len(export.max_model_bytes + 1)
+            .expect("length");
+        assert_eq!(error(&path), Some(Error::Incompatible));
+    }
+}
+
+#[test]
+fn a_matching_file_can_be_read_only_as_a_regular_export() {
+    let pin = r#"{
+        "filename":"fixture.onnx","max_model_bytes":3,
+        "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }"#;
+    let export: Export = serde_json::from_str(pin).expect("valid digest");
+    for invalid in ["", "ZZ", "BA", "é"] {
+        assert!(serde_json::from_str::<Export>(&pin.replacen("ba", invalid, 1)).is_err());
+    }
+    let dir = tempfile::tempdir().expect("test folder");
+    let file = dir.path().join(&export.filename);
+    fs::write(&file, b"abc").expect("test file");
+    assert_eq!(export.read(&file, &ACTIVE).expect("reviewed bytes"), b"abc");
     #[cfg(unix)]
     {
-        let alias = dir.path().join("alias");
-        std::os::unix::fs::symlink(&path, &alias).expect("symlink");
-        assert_eq!(Network::load(&alias, &ACTIVE).err(), Some(Error::Missing));
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+        assert_eq!(export.read(&link, &ACTIVE).err(), Some(Error::Incompatible));
     }
-    File::create(&path)
-        .expect("sparse")
-        .set_len(CONTRACT.max_model_bytes + 1)
-        .expect("length");
-    assert_eq!(error(), Some(Error::Incompatible));
-    assert_eq!(CONTRACT.sha256.len(), 64);
-    assert!(CONTRACT.sha256.bytes().all(|v| v.is_ascii_hexdigit()));
 }
 
 #[test]
