@@ -13,7 +13,6 @@ import torch
 from PIL import Image
 
 import artifact
-import fit
 import preprocess
 import probe
 from contract import CONTRACT
@@ -221,7 +220,7 @@ def run(
     if mode == "evaluate" and destination.exists(follow_symlinks=False):
         raise FileExistsError
     pin = contract.load()
-    fit.configure(fitting.CONFIG)
+    fitting.CONFIG.configure_cpu()
     if mode == "bench":
         return dict(bench(root, pin))
     record = publish.reviewed(root, pin, require_current=mode == "evaluate")

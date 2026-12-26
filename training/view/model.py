@@ -1,5 +1,7 @@
 """Conditional chest, frontal and PA logits. A missing reference contributes no loss."""
 
+from functools import cache
+
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -21,14 +23,20 @@ _REFERENCES = {
     Label.FRONTAL: (1, 1, -1),
     Label.CHEST: (1, -1, -1),
 }
-_TARGETS = torch.tensor([_REFERENCES[label] for label in Label], dtype=torch.float32)
 EDGE = cohort.SIDE // 6
 CORNERS = (slice(None, EDGE), slice(-EDGE, None))
 
 
-def targets(labels: Tensor) -> Tensor:
+@cache
+def _targets(device: torch.device) -> Tensor:
+    return torch.tensor([_REFERENCES[label] for label in Label], dtype=torch.float32, device=device)
+
+
+def targets(labels: Tensor, *, device: torch.device | None = None) -> Tensor:
     cohort.check_labels(labels)
-    return _TARGETS[labels]
+    if device is not None:
+        labels = labels.to(device)
+    return _targets(labels.device)[labels]
 
 
 def loss(logits: Tensor, target: Tensor) -> Tensor:
@@ -39,10 +47,11 @@ def loss(logits: Tensor, target: Tensor) -> Tensor:
         or logits.shape != target.shape
         or logits.dtype != torch.float32
         or target.dtype != torch.float32
-        or logits.device.type != "cpu"
-        or target.device.type != "cpu"
-        or not logits.isfinite().all()
-        or not (target[:, None] == _TARGETS).all(2).any(1).all()
+        or logits.device != target.device
+        or not (
+            logits.isfinite().all()
+            & (target[:, None] == _targets(target.device)).all(2).any(1).all()
+        )
     ):
         raise PipelineError(Reason.INVALID_SCORES)
     # A projection lookup is the hard task. Give it half the weight. Per-class
@@ -56,45 +65,51 @@ def loss(logits: Tensor, target: Tensor) -> Tensor:
 def augment(x: Tensor, y: Tensor) -> fit.Tensors:
     """Small pose and exposure changes preserve the reference projection."""
     n = len(x)
-    angle = (torch.rand(n) - 0.5) * 0.20
-    scale = 0.9 + 0.2 * torch.rand(n)
-    flip = torch.where(torch.rand(n) < 0.5, -1.0, 1.0)
-    theta = torch.empty(n, 2, 3)
+    device = x.device
+    angle = (torch.rand(n, device=device) - 0.5) * 0.20
+    scale = 0.9 + 0.2 * torch.rand(n, device=device)
+    flip = torch.where(torch.rand(n, device=device) < 0.5, -1.0, 1.0)
+    theta = x.new_empty((n, 2, 3))
     a, b = scale * angle.cos(), scale * angle.sin()
     theta[:, 0, 0], theta[:, 0, 1] = a * flip, -b
     theta[:, 1, 0], theta[:, 1, 1] = b * flip, a
-    theta[:, :, 2] = (torch.rand(n, 2) - 0.5) * 0.2
+    theta[:, :, 2] = (torch.rand(n, 2, device=device) - 0.5) * 0.2
     grid = F.affine_grid(theta, list(x.size()), align_corners=False)
     x = F.grid_sample(x, grid, padding_mode="border", align_corners=False)
     # Randomly occlude corners to reduce dependence on printed markers.
     for r in CORNERS:
         for c in CORNERS:
             patch = x[:, :, r, c]
-            patch[torch.rand(n) < 0.25] = 0
-    x = x.clamp_min(0).pow(0.7 + torch.rand(n, 1, 1, 1) * 0.6)
+            patch.masked_fill_(torch.rand(n, 1, 1, 1, device=device) < 0.25, 0)
+    x = x.clamp_min(0).pow(0.7 + torch.rand(n, 1, 1, 1, device=device) * 0.6)
     return x + torch.randn_like(x) * 0.012, y
 
 
-def distractors(count: int) -> Tensor:
+def distractors(count: int, device: torch.device) -> Tensor:
     """Multiscale random textures for outlier exposure, separate from the probe fixtures."""
     fields = []
     for width in (2, 6, 16, cohort.SIDE):
-        x = torch.rand(count, 1, width, width)
+        x = torch.rand(count, 1, width, width, device=device)
         x = F.interpolate(x, size=cohort.SIDE, mode="bilinear", align_corners=False)
         x[::2] = (x[::2] > 0.5).float()
         fields.append(x)
     return torch.cat(fields)
 
 
-def training_examples(dataset: fit.Tensors) -> fit.Tensors:
+def training_examples(dataset: fit.Tensors, *, device: torch.device) -> fit.Tensors:
     x, y = dataset
     cohort.check_fields(x)
     if y.shape != x.shape[:1]:
         raise PipelineError(Reason.INVALID_COHORT)
-    references = targets(y)
-    noise = distractors(max(1, len(y) // 64))
-    other = _TARGETS[Label.OTHER].expand(len(noise), -1)
-    return torch.cat((x, noise)), torch.cat((references, other))
+    references = targets(y, device=device)
+    noise = distractors(max(1, len(y) // 64), device)
+    other = _targets(device)[Label.OTHER].expand(len(noise), -1)
+    # Copy the host cache straight into its final allocation. Concatenating a
+    # device copy with the negatives would briefly duplicate over 2 GiB.
+    fields = noise.new_empty((len(x) + len(noise), *x.shape[1:]))
+    fields[: len(x)].copy_(x)
+    fields[len(x) :].copy_(noise)
+    return fields, torch.cat((references, other))
 
 
 class Classifier(nn.Module):
@@ -140,7 +155,7 @@ class Screen(nn.Module):
     def __init__(self, classifier: Classifier, temperatures: list[float]) -> None:
         super().__init__()
         self.classifier = classifier
-        t = torch.tensor(checked_temperatures(temperatures), dtype=torch.float32)
+        t = torch.tensor(checked_temperatures(temperatures), dtype=torch.float32, device="cpu")
         self.register_buffer("temperatures", t)
 
     def forward(self, image: Tensor) -> Tensor:

@@ -1,7 +1,8 @@
 # Model development
 
-Strata uses two independent CPU graphs. [View v1](view-v1.md) screens
-the image and projection. [Quality v1](quality-v1.md) contains separate
+Strata trains on a GPU by default and exports two independent CPU graphs.
+[View v1](view-v1.md) screens the image and projection.
+[Quality v1](quality-v1.md) contains separate
 inspiration and rotation estimators. Each model card describes its intended
 use, training choices, evidence and limitations. Read the [dataset guide](datasets.md)
 for the original sources and terms.
@@ -30,10 +31,18 @@ sh training/check.sh
 ```
 
 The script creates separate temporary environments for Ruff and mypy and
-for the pinned CPU pipeline. The first run can download Python and packages.
+for the pinned pipeline. The first run can download Python and packages.
 Use `UV_OFFLINE=1 sh training/check.sh` with a populated cache. The tests
-include small fits and exports for both graphs on generated inputs. They require
-no experiment directory, archives or installed model. With an existing
+include small fits, interrupted runs and CPU exports on generated inputs.
+They require no experiment directory, archives or installed model.
+
+| Check | Fit device |
+| --- | --- |
+| `sh training/check.sh mps` | Apple Silicon with Metal |
+| `sh training/check.sh cuda` | NVIDIA CUDA on Linux |
+| `sh training/check.sh cpu` or `sh training/check.sh` | Explicit CPU tests, including CI |
+
+Each hardware check requires the selected device. With an existing
 training environment, run a focused case with
 `python -m unittest discover -s training -k odd_sized_pattern`.
 To check acquisition, storage and installation with third-party packages
@@ -44,7 +53,63 @@ python -ISB -m unittest discover -s training -p test_acquire.py
 python -ISB -m unittest discover -s training -p test_artifact.py
 ```
 
-## Reproduce view v1
+## Choose a training device
+
+Both `fit` and `view fit` accept `--device auto|mps|cuda|cpu`. The default
+(`auto`) requires MPS on Apple Silicon or CUDA on an NVIDIA GPU. The CLI
+prints the resolved device before fitting. Training requires deterministic
+FP32 execution with autocast disabled. Missing hardware, unsupported operations
+and insufficient device memory stop the fit. There is no CPU retry.
+
+- **Apple Silicon** uses the native macOS PyTorch wheel. Leave the
+  [MPS options](https://docs.pytorch.org/docs/2.16/mps_environment_variables.html)
+  `PYTORCH_ENABLE_MPS_FALLBACK`, `PYTORCH_MPS_FAST_MATH` and
+  `PYTORCH_MPS_PREFER_METAL` unset. MPS fallback warnings stop training.
+  The training kernels use contiguous NCHW tensors because channels-last
+  convolution backward can abort on Metal.
+- **NVIDIA** uses the first visible GPU. Set `CUDA_VISIBLE_DEVICES` before
+  launch to select a card. For the CUDA 13.2 wheel, add `--torch-backend cu132`
+  to the `uv pip install` commands below. The
+  [training setup](../training/execution.py) disables cuDNN benchmarking
+  and TF32 and sets
+  [`CUBLAS_WORKSPACE_CONFIG=:4096:8`](https://docs.nvidia.com/cuda/cublas/index.html#results-reproducibility).
+  Remove conflicting overrides such as `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE`
+  before launch.
+- **CPU** requires `--device cpu` on each fit, for example
+  `python training/run.py --root "$run" fit rotation --device cpu` or
+  `python training/run.py --root "$view" view fit 64 --device cpu`.
+  On Linux, add `--torch-backend cpu` at installation for a CPU-only environment.
+
+Archive decoding, the split audit and the view cache use host memory.
+The development tensors, random permutations, augmentation, both forward
+passes, losses, gradients and AdamW moments stay on the selected device.
+The view training and selection tensors alone need about 3 GiB, before
+activations and temporary storage. Freeze, calibration, ONNX export, parity,
+evaluation and benchmarking use the CPU. They never select a training GPU.
+The desktop still runs the pinned graphs offline with RTen.
+
+### Recover a fit
+
+Rerun the same command after interruption. Both pipelines atomically save
+the first completed epoch and every fifth epoch. Each
+[checkpoint](../training/checkpoint.py) contains the run settings,
+CPU snapshots of the current and best weights,
+AdamW buffers, schedule, loss history, selected epoch and random states for
+the CPU and the active GPU. Tied validation losses keep the earliest epoch.
+Recovery checks the archive checksums and tensors, reconstructs the schedule
+and restores the random streams before the next shuffle. A completed fit
+refuses to overwrite its weights.
+
+Both fits in a run must use the same device, hardware, precision, software
+environment (including the full PyTorch build), configuration, source hashes
+and Git revision when available. Each fit checks its partner's saved settings
+before loading development tensors, even if the partner was interrupted.
+Resume also checks the task or resolution and cohort information. Start
+a fresh run after a change. There is no checkpoint conversion.
+[PyTorch determinism](https://docs.pytorch.org/docs/2.16/notes/randomness.html)
+does not imply equal results across devices or versions.
+
+## Train a view candidate
 
 Review the [data terms](datasets.md#data-used-for-view-v1) first. This run
 needs about 50 GiB for verified archives, plus space for the environment,
@@ -60,7 +125,7 @@ mkdir -p "$parent"
 view=$(mktemp -d "$parent/view-v1.XXXXXXXX")
 uv venv --python 3.14.7 "$view/env"
 . "$view/env/bin/activate"
-uv pip install --only-binary :all: --torch-backend cpu \
+uv pip install --only-binary :all: \
     -r training/requirements.txt -r training/view/requirements.txt
 uv pip check
 python training/run.py --root "$view" view fetch
@@ -85,15 +150,14 @@ python training/run.py --root "$view" view freeze
    The private cache holds pooled development fields, labels, grouped test
    indices and integrity hashes. It contains no test tensors. Each consumer
    verifies its file digest, layout and row count before using a partition.
-2. Fit both resolutions. Rerun the same command to resume from the first or
-   every fifth epoch. Checkpoint state and selection follow the quality
-   procedure below. Freeze selects one checkpoint, sets temperatures and
+2. Fit both resolutions on the [same device](#choose-a-training-device).
+   Freeze selects one checkpoint, sets temperatures and
    decision thresholds, tests sensitivity to hidden corners and altered
    orientation, and fixes the PA/AP comparisons. The held-out labels never
    choose these values.
 3. Repeat through freeze in a second private directory, without evaluation.
    With `replay` pointing to that directory, compare two runs made with
-   the same checkout, revision and environment.
+   the same hardware, checkout, revision and environment.
 
 ```sh
 (
@@ -109,9 +173,10 @@ python training/run.py --root "$view" view freeze
 )
 ```
 
-4. Rebuild the parity probe with the [view contract](../training/view-v1.json).
-   Run the generated comparisons. Leave the held-out images sealed on a
-   reproduction. The published run has already been evaluated.
+4. A new fit is a candidate. Matching another run does not authorize
+   installation or held-out evaluation. For the generated comparisons below,
+   set `view` to the reviewed private archive and rebuild the parity probe
+   with the [view contract](../training/view-v1.json).
 
 ```sh
 cargo build --locked --release --example check_quality
@@ -170,21 +235,13 @@ umask 077
 parent="$HOME/.local/share/strata-research"
 mkdir -p "$parent"
 run=$(mktemp -d "$parent/quality-v1.XXXXXXXX")
-python3.14 -m venv "$run/env"
+uv venv --python 3.14.7 "$run/env"
 . "$run/env/bin/activate"
-python -m pip install --only-binary=:all: -r training/requirements.txt -r training/view/requirements.txt
-python -m pip check
-python -m unittest discover -s training
+uv pip install --only-binary :all: \
+    -r training/requirements.txt -r training/view/requirements.txt
+uv pip check
 cargo build --locked --release --example check_quality
 python training/run.py --root "$run" fetch
-```
-
-For Linux CPU-only development, use the following package installation
-command in the active environment. The run records the complete PyTorch
-build, including the `+cpu` suffix.
-
-```sh
-uv pip install --only-binary=:all: --torch-backend cpu -r training/requirements.txt -r training/view/requirements.txt
 ```
 
 The [loader](../training/data.py) verifies the byte count and SHA-256 of
@@ -201,18 +258,8 @@ python training/run.py --root "$run" freeze
 
 1. Check the [cohort counts](quality-v1.md#cohort-audit) before training.
    Both fits recalculate the joint split before any augmentation.
-2. Each [fit](../training/fit.py) starts from random initialization. Rerun
-   the same command after interruption to restore model, optimizer, schedule,
-   random stream, history and best checkpoint. The first epoch and each fifth
-   epoch are saved. Resume checks the signature, history, selected epoch,
-   random state, model tensors and AdamW buffers. It reconstructs the learning
-   rate schedule and compares optimizer settings before restoring them.
-   A completed checkpoint
-   stops the run. Each private JSON record binds the environment, source
-   hashes, Git revision when available, archives, split counts, configuration,
-   history and weights.
-   If a recorded source changes, keep the old run intact. Use the original
-   revision to resume it or start in a new run directory.
+2. Each [fit](../training/fit.py) starts from seeded random initialization.
+   Use the [recovery procedure](#recover-a-fit) after an interruption.
 3. [Freeze](../training/release.py) fixes validation choices and publishes
    the self-contained graph before `frozen.json`. After interruption, rerun
    the command. A partial pair can be completed only with identical bytes.
@@ -245,10 +292,10 @@ python training/run.py --root "$run" stress
 ```
 
 To check reproducibility, repeat through `freeze` in a new shell with the
-same checkout and pinned packages. Keep the second test set sealed. In the
-first shell, set `replay` to the second run directory. Compare training
-histories, checkpoints, frozen cutoffs and export byte for byte. This exits
-on the first difference without printing file contents.
+same hardware, checkout and pinned packages. Keep the second test set
+sealed. In the first shell, set `replay` to the second run directory.
+Compare training histories, checkpoints, frozen cutoffs and export byte
+for byte. This exits on the first difference without printing file contents.
 
 ```sh
 (

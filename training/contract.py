@@ -12,6 +12,7 @@ from typing import Literal, get_args
 from errors import PipelineError, Reason
 
 Task = Literal["inspiration", "rotation"]
+DeviceChoice = Literal["auto", "mps", "cuda", "cpu"]
 Partition = Literal["train", "validation", "test"]
 Split = Literal[Partition, "excluded"]
 TASKS: tuple[Task, ...] = get_args(Task)

@@ -66,9 +66,9 @@ jobs:
           require-checksums: true
           enable-cache: false
 
-      - name: Check the Python pipeline on generated inputs
+      - name: Check CPU training and export on generated inputs
         if: *training
-        run: sh training/check.sh
+        run: sh training/check.sh cpu
 
       - name: Build and test
         if: *full

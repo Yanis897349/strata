@@ -109,10 +109,10 @@ def localization(
     """Audit the reference model's anatomical intermediates against manual annotations."""
     if sample.task == "rotation":
         points = positions(net.rotation(field(image, "rotation")))[0] + OFFSET
-        target = torch.tensor(sample.landmarks)
+        target = torch.tensor(sample.landmarks, device=image.device)
         return {"horizontal_mae_px": float((points - target).abs().mean())}
     predicted = net.inspiration(field(image, "inspiration"))[0].sigmoid()
-    target = mask_target(data.masks(archive, sample))
+    target = mask_target(data.masks(archive, sample), device=image.device)
     dice = 2 * (predicted * target).sum((1, 2)) / (predicted + target).sum((1, 2))
     return {"lung_soft_dice": float(dice[0]), "rib_soft_dice": float(dice[1])}
 

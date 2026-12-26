@@ -2,6 +2,7 @@
 
 import unittest
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,7 +12,9 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
+import checkpoint
 import data
+import execution
 import fit
 import network
 import preprocess
@@ -19,22 +22,29 @@ import probe
 import release
 from contract import Task
 from errors import PipelineError, Reason
+from test_execution import training_device
+
+
+def trial_for(directory: str, device: str) -> checkpoint.Trial:
+    runtime = execution.Record(device=device, hardware="generated", precision="float32")
+    return checkpoint.Trial(Path(directory) / "model.pt", runtime, fit.CONFIG, {})
 
 
 class Training(unittest.TestCase):
     def test_invalid_configuration_cannot_change_the_random_stream(self) -> None:
-        invalid: tuple[Callable[[], fit.Config], ...] = (
-            lambda: fit.Config(seed=True),
-            lambda: fit.Config(seed=2**64),
-            lambda: fit.Config(weight_decay=True),
-            lambda: fit.Config(learning_rate=True),
-            lambda: fit.Config(learning_rate=float("nan")),
-            lambda: fit.Config(threads=0),
+        invalid: tuple[Callable[[], execution.Config], ...] = (
+            lambda: replace(fit.CONFIG, seed=True),
+            lambda: replace(fit.CONFIG, seed=2**64),
+            lambda: replace(fit.CONFIG, weight_decay=True),
+            lambda: replace(fit.CONFIG, learning_rate=True),
+            lambda: replace(fit.CONFIG, learning_rate=float("nan")),
+            lambda: replace(fit.CONFIG, threads=0),
         )
         for build in invalid:
-            with patch("fit.torch.manual_seed") as seed, self.assertRaises(PipelineError) as error:
-                fit.configure(build())
-            seed.assert_not_called()
+            before = torch.get_rng_state()
+            with self.assertRaises(PipelineError) as error:
+                build().configure_cpu()
+            self.assertTrue(torch.equal(torch.get_rng_state(), before))
             self.assertIs(error.exception.reason, Reason.TRAINING_CONFIG)
 
     def test_empty_development_partition_reports_the_split_failure(self) -> None:
@@ -43,11 +53,10 @@ class Training(unittest.TestCase):
             with ZipFile(root / data.RELEASES["rotation"].name, "w") as archive:
                 archive.writestr("excluded", b"unused")
             with self.assertRaises(PipelineError) as failure:
-                fit.development(root, "rotation", [])
+                fit.development(root, "rotation", [], device=torch.device("cpu"))
             self.assertIs(failure.exception.reason, Reason.EMPTY_PARTITION)
 
     def test_optimizer_rejects_misaligned_or_empty_data_before_using_randomness(self) -> None:
-        cfg = fit.Config(epochs=1)
         x = torch.zeros(2, 1, 64, 64)
         y = torch.zeros(2, 2, 32, 32)
         net = network.Masks()
@@ -60,8 +69,24 @@ class Training(unittest.TestCase):
                 with self.subTest(train=train[1].shape, valid=valid[1].shape):
                     state = torch.get_rng_state()
                     with self.assertRaises(PipelineError):
-                        fit.train(net, cfg, train, valid, Path(folder) / "resume.pt", "same")
+                        fit.train(
+                            net,
+                            train,
+                            valid,
+                            trial_for(folder, "cpu"),
+                        )
                     self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
+    def test_optimizer_rejects_cpu_data_for_a_gpu_fit(self) -> None:
+        batch = (torch.zeros(2, 1, 64, 64), torch.zeros(2, 2, 32, 32))
+        with TemporaryDirectory() as folder, self.assertRaises(PipelineError) as failure:
+            fit.train(
+                network.Masks(),
+                batch,
+                batch,
+                trial_for(folder, "cuda:0"),
+            )
+        self.assertIs(failure.exception.reason, Reason.DEVICE_MISMATCH)
 
     def test_rotation_index_is_invariant_to_reflection_with_exchanged_clavicles(self) -> None:
         logits = torch.full((1, 3, 128), -100.0)
@@ -84,26 +109,32 @@ class Training(unittest.TestCase):
             np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
 
     def test_resume_restores_optimizer_schedule_and_random_stream(self) -> None:
-        cfg = fit.Config(epochs=3, batch=2, threads=1)
-        x = torch.linspace(-1, 1, 4 * 64 * 64).reshape(4, 1, 64, 64)
-        y = (x[:, :, ::2, ::2] > 0).float().expand(-1, 2, -1, -1)
+        cfg = replace(fit.CONFIG, epochs=3, batch=2, threads=1)
+        device = training_device()
         with TemporaryDirectory() as directory:
-            resume = Path(directory) / "state.pt"
+            destination = Path(directory) / "state.pt"
+            resume = Path(directory) / "state.resume.pt"
 
             def train(
                 signature: str,
                 on_checkpoint: Callable[[fit.CheckpointProgress], None] | None = None,
-            ) -> tuple[fit.Weights, int, fit.History]:
-                fit.configure(cfg)
-                return fit.train(
-                    network.Masks(),
-                    cfg,
-                    (x, y),
-                    (x, y),
-                    resume,
-                    signature,
-                    on_checkpoint=on_checkpoint,
-                )
+            ) -> checkpoint.Result:
+                plan = checkpoint.Plan({"state": "state"}, "name", cfg, {"case": signature})
+                with plan.begin(destination.parent, "state", device) as trial:
+                    x = torch.linspace(-1, 1, 5 * 64 * 64, device=device).reshape(5, 1, 64, 64)
+                    y = (x[:, :, ::2, ::2] > 0).float().expand(-1, 2, -1, -1)
+                    with device:
+                        model = network.Masks()
+                    result = fit.train(
+                        model,
+                        (x, y),
+                        (x, y),
+                        trial,
+                        on_checkpoint=on_checkpoint,
+                    )
+                self.assertTrue(all(t.device == device for t in model.state_dict().values()))
+                self.assertTrue(all(t.device.type == "cpu" for t in result.weights.values()))
+                return result
 
             def interrupt(progress: fit.CheckpointProgress) -> None:
                 self.assertTrue(resume.is_file())
@@ -112,31 +143,52 @@ class Training(unittest.TestCase):
 
             with self.assertRaises(KeyboardInterrupt):
                 train("same", interrupt)
-            with self.assertRaises(ValueError):
+            with self.assertRaises(PipelineError) as failure:
                 train("different")
+            self.assertIs(failure.exception.reason, Reason.CHANGED_CONFIG)
             state = torch.load(resume, weights_only=True)
-            key = next(iter(state["best"]))
+            self.assertEqual(state["rng"].keys(), {"cpu", device.type})
+            self.assertTrue(all(t.device.type == "cpu" for t in state["model"].values()))
+            original = resume.read_bytes()
+            damaged = bytearray(original)
+            stream = state["rng"][device.type].numpy().tobytes()
+            damaged[original.index(stream)] ^= 1
+            resume.write_bytes(damaged)
+            with self.assertRaises(PipelineError) as failure:
+                train("same")
+            self.assertIs(failure.exception.reason, Reason.INVALID_RESUME)
+            resume.write_bytes(original)
+            self.assertIsNone(state["best"])
+            key = next(iter(state["model"]))
             optimizer = state["optimizer"]
             (group,) = optimizer["param_groups"]
             buffers = optimizer["state"]
+            for moments in buffers.values():
+                self.assertTrue(all(t.device.type == "cpu" for t in moments.values()))
             for corrupt in (
-                {"epoch": True},
+                {"record": "invalid"},
+                {"unexpected": True},
+                {"selected_epoch": True},
                 {"history": [[0.25, float("nan")]]},
-                {"history": [[0.25, 0.9], [0.25, 0.2]], "epoch": 1},
-                {"best": state["best"] | {key: torch.zeros(1)}},
+                {"history": [[0.25, 0.9], [0.25, 0.2]], "selected_epoch": 1},
+                {"best": state["model"] | {key: state["model"][key] + 1}},
                 {"model": state["model"] | {key: state["model"][key].double()}},
                 {"schedule": state["schedule"] | {"last_epoch": True}},
                 {"schedule": state["schedule"] | {"T_max": float(cfg.epochs)}},
+                {"optimizer": optimizer | {"unknown": True}},
+                {"optimizer": optimizer | {"state": {float(k): v for k, v in buffers.items()}}},
                 {"optimizer": optimizer | {"param_groups": [group | {"lr": 0.0}]}},
                 {"optimizer": optimizer | {"param_groups": [group | {"weight_decay": 1.0}]}},
                 {
                     "optimizer": optimizer
                     | {"state": buffers | {0: buffers[0] | {"step": torch.tensor(0.0)}}}
                 },
-                {"rng": state["rng"][:8]},
+                {"rng": state["rng"] | {device.type: state["rng"][device.type][:8]}},
+                {"rng": state["rng"] | {"cpu": torch.Generator().manual_seed(9999).get_state()}},
+                {"rng": state["rng"]["cpu"]},
             ):
                 with (
-                    patch("fit.torch.load", return_value=state | corrupt),
+                    patch("checkpoint.torch.load", return_value=state | corrupt),
                     self.assertRaises(PipelineError) as failure,
                 ):
                     train("same")
@@ -148,10 +200,55 @@ class Training(unittest.TestCase):
             self.assertEqual(history, expected)
             self.assertTrue(all(torch.equal(t, uninterrupted[k]) for k, t in resumed.items()))
 
+    def test_interrupted_save_preserves_the_earlier_best_and_a_resumable_epoch(self) -> None:
+        cfg = replace(fit.CONFIG, epochs=5, batch=2, threads=1)
+        device = training_device()
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "tiny.pt"
+            resume = destination.with_suffix(".resume.pt")
+
+            def train(*, stop: bool = False) -> checkpoint.Result:
+                plan = checkpoint.Plan({"tiny": "tiny"}, "name", cfg, {})
+                with plan.begin(destination.parent, "tiny", device) as trial:
+                    net = torch.nn.Linear(1, 1, device=device)
+                    batch = (torch.ones(2, 1, device=device), torch.zeros(2, 1, device=device))
+                    return fit.optimize(
+                        net,
+                        batch,
+                        batch,
+                        trial,
+                        transform=lambda x, y: (x, y),
+                        criterion=lambda output, target: (output - target).square().mean(),
+                        # Force a tie so a later checkpoint has to preserve the first model.
+                        metric=lambda output, _: output.new_zeros(()),
+                        on_checkpoint=interrupt if stop else None,
+                    )
+
+            def interrupt(_: fit.CheckpointProgress) -> None:
+                raise KeyboardInterrupt
+
+            with self.assertRaises(KeyboardInterrupt):
+                train(stop=True)
+            original = resume.read_bytes()
+            first = torch.load(resume, weights_only=True)["model"]
+            with (
+                patch.object(torch.serialization, "get_crc32_options", return_value=False),
+                self.assertRaises(PipelineError) as failure,
+            ):
+                train()
+            self.assertIs(failure.exception.reason, Reason.CHECKPOINT_CHECKSUMS)
+            self.assertEqual(resume.read_bytes(), original)
+            trained = train()
+            self.assertEqual(trained.selected, 1)
+            self.assertNotEqual(resume.read_bytes(), original)
+            restored = train()
+            self.assertEqual(restored.history, trained.history)
+            self.assertTrue(all(torch.equal(v, restored.weights[k]) for k, v in first.items()))
+
 
 class Inference(unittest.TestCase):
     def test_single_image_inference_owns_its_gradient_context(self) -> None:
-        fit.configure(fit.Config(threads=1))
+        replace(fit.CONFIG, threads=1).configure_cpu()
         net = network.Quality(network.Masks(), network.Landmarks(), 0.25).eval()
         image = torch.from_numpy(preprocess.normalize(probe.pattern(512, 512)))[None, None]
         with torch.enable_grad():
@@ -198,7 +295,7 @@ class Inference(unittest.TestCase):
     def test_generated_network_exports_six_measurements_without_external_files(self) -> None:
         import onnx
 
-        fit.configure(fit.Config(threads=1))
+        replace(fit.CONFIG, threads=1).configure_cpu()
         net = network.Quality(network.Masks(), network.Landmarks(), 0.25).eval()
         blob = release.export(net)
         graph = onnx.load_model_from_string(blob).graph
