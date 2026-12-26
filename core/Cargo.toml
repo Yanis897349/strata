@@ -23,5 +23,9 @@ vyna-dcm-core = "0.6.1"
 # Use the same decoder as image, with strict scan validation enabled.
 zune-jpeg = "0.5.17"
 
+[target.'cfg(unix)'.dependencies]
+# Atomic nonblocking and no-follow flags for regular-file opens.
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true

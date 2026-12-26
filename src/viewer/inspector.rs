@@ -270,6 +270,9 @@ impl Inspector {
                 .flex_col()
                 .gap(px(if compact { 7. } else { 12. }));
         if let (Some(study), Dock::Quality(mode)) = (study, layout.dock) {
+            // Keep the three-line PA prompt, action and warning together even
+            // with a client title bar and the taller toolbar at minimum height.
+            let section = section.when(compact, |el| el.py(px(6.)).gap(px(5.)));
             return panel.child(study.quality_section(section, controls, mode));
         }
 
@@ -404,7 +407,7 @@ impl RenderOnce for Panel {
             cx,
             window,
             target: self.interactive.then_some(&self.viewer),
-            hovered: viewer.hovered,
+            viewer,
         };
         viewer
             .inspector

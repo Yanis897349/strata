@@ -9,7 +9,7 @@ from io import BytesIO
 from pathlib import Path
 from struct import Struct
 from subprocess import DEVNULL, PIPE, Popen
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -21,6 +21,9 @@ from contract import CONTRACT, INPUT_SHAPE, OUTPUT_SHAPE, TASKS
 from errors import PipelineError, Reason
 from network import Quality
 
+if TYPE_CHECKING:
+    from view.contract import ViewContract
+
 PROBE = Path(__file__).resolve().parents[1] / "target/release/examples/check_quality"
 RESPONSE = Struct(f"<32s{OUTPUT_SHAPE[1]}f{len(TASKS)}b")
 
@@ -31,11 +34,13 @@ class Pipe:
     stdout: IO[bytes]
 
 
-def handshake(pipe: Pipe) -> None:
+def handshake(pipe: Pipe, view: ViewContract | None = None) -> None:
     """An old probe may pass the fixtures while using different eligibility rules."""
-    pipe.stdin.write(b"SQA3")
+    pipe.stdin.write(b"SQA3" if view is None else b"SVW1")
     pipe.stdin.flush()
-    expected = CONTRACT.source_sha256 + preprocess.IMAGE_RULES.source_sha256
+    expected = CONTRACT.export.source_sha256 + preprocess.IMAGE_RULES.source_sha256
+    if view is not None:
+        expected += view.export.source_sha256
     if pipe.stdout.read(len(expected)) != expected:
         raise PipelineError(Reason.STALE_PROBE)
 
@@ -71,19 +76,24 @@ def compare(
 
 
 @contextmanager
-def connect(root: Path) -> Iterator[Pipe]:
+def connect(root: Path, view: ViewContract | None = None) -> Iterator[Pipe]:
+    var, name = (
+        ("STRATA_QUALITY_MODEL", CONTRACT.export.filename)
+        if view is None
+        else ("STRATA_VIEW_MODEL", view.export.filename)
+    )
     with Popen(
         [PROBE, "compare"],
         stdin=PIPE,
         stdout=PIPE,
         stderr=DEVNULL,
-        env={**os.environ, "STRATA_QUALITY_MODEL": str(root / CONTRACT.filename)},
+        env={**os.environ, var: str(root / name)},
     ) as process:
         try:
             if process.stdin is None or process.stdout is None:
                 raise PipelineError(Reason.MISSING_PIPES)
             pipe = Pipe(process.stdin, process.stdout)
-            handshake(pipe)
+            handshake(pipe, view)
             yield pipe
             process.stdin.write(bytes(4))
             process.stdin.close()

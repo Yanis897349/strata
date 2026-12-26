@@ -2,7 +2,10 @@
 use std::sync::Arc;
 
 use gpui::{Context, Div, Role, SharedString, div, prelude::*, px, rgb, text};
-use strata_core::quality::{self, Assessment, CONTRACT, Error, Measurement};
+use strata_core::quality::{
+    self, Assessment, CONTRACT, Error, Measurement,
+    view::{self, Decision},
+};
 
 use super::{
     Radiograph, Screen, Study, Viewer,
@@ -27,68 +30,120 @@ impl Panel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    View,
+    Quality,
+}
+
+/// Identifies one actionable panel state across display edits. The viewer
+/// expires it on each panel opening and analysis transition.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Revision(pub(super) u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Confirm,
+    Retry(Stage),
+    Cancel(Stage),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum State {
-    Unconfirmed,
-    Pending,
+    Unscreened,
+    Pending(Stage),
+    Screened(Result<Decision, Error>),
     Finished(Result<Assessment, Error>),
 }
 
 impl State {
     pub(super) fn for_image(image: &Radiograph) -> Self {
         if quality::supports(image) {
-            Self::Unconfirmed
+            Self::Unscreened
         } else {
-            Self::Finished(Err(Error::Unsupported))
+            Self::Screened(Err(Error::Unsupported))
         }
     }
 
-    fn action(self) -> Option<Command> {
+    fn action(self) -> Option<Action> {
+        let retry = |stage, error| match error {
+            Error::Missing | Error::Incompatible | Error::Failed | Error::Cancelled => {
+                Some(Action::Retry(stage))
+            }
+            Error::LowContrast | Error::Unsupported => None,
+        };
         match self {
-            Self::Unconfirmed => Some(Command::ConfirmQuality),
-            Self::Pending => Some(Command::CancelQuality),
-            Self::Finished(Err(
-                Error::Missing | Error::Incompatible | Error::Failed | Error::Cancelled,
-            )) => Some(Command::RetryQuality),
-            Self::Finished(Ok(_) | Err(Error::Unsupported | Error::LowContrast)) => None,
+            Self::Screened(Ok(Decision::Pa)) => Some(Action::Confirm),
+            Self::Pending(stage) => Some(Action::Cancel(stage)),
+            Self::Screened(Err(error)) => retry(Stage::View, error),
+            Self::Finished(Err(error)) => retry(Stage::Quality, error),
+            Self::Unscreened
+            | Self::Screened(Ok(
+                Decision::Ap | Decision::Lateral | Decision::Other | Decision::Uncertain,
+            ))
+            | Self::Finished(Ok(_)) => None,
         }
     }
 }
 
 impl Viewer {
     fn quality_changed(&mut self) {
-        if matches!(
-            self.hovered,
-            Some(Command::ConfirmQuality | Command::RetryQuality | Command::CancelQuality)
-        ) {
+        self.analysis_revision.0 += 1;
+        if matches!(self.hovered, Some(Command::Analysis(..))) {
             self.hovered = None;
         }
         self.inspector.reset_scroll();
     }
 
-    pub(super) fn quality_action(&mut self, command: Command, cx: &mut Context<Self>) {
-        let Screen::Ready(study) = &mut self.screen else {
-            return;
-        };
-        if study.quality_panel.is_none() || study.quality.action() != Some(command) {
-            return;
-        }
-        if command == Command::CancelQuality {
-            self.cancel_analysis();
-        } else {
-            study.quality = State::Pending;
+    pub(super) fn open_quality(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Ready(study) = &mut self.screen {
+            study.quality_panel = Some(Panel::Summary);
+            if study.quality == State::Unscreened {
+                study.quality = State::Pending(Stage::View);
+            }
             self.quality_changed();
             self.schedule_analysis(cx);
         }
+    }
+
+    pub(super) fn quality_action(
+        &mut self,
+        revision: Revision,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) {
+        let Screen::Ready(study) = &mut self.screen else {
+            return;
+        };
+        if revision != self.analysis_revision
+            || study.quality_panel.is_none()
+            || study.quality.action() != Some(action)
+        {
+            return;
+        }
+        let stage = match action {
+            Action::Confirm => Stage::Quality,
+            Action::Retry(stage) => stage,
+            Action::Cancel(_) => {
+                self.cancel_analysis();
+                cx.notify();
+                return;
+            }
+        };
+        study.quality = State::Pending(stage);
+        self.quality_changed();
+        self.schedule_analysis(cx);
         cx.notify();
     }
 
     pub(super) fn cancel_analysis(&mut self) {
         self.analysis.cancel();
-        if let Screen::Ready(study) = &mut self.screen
-            && study.quality == State::Pending
-        {
-            study.quality = State::Finished(Err(Error::Cancelled));
+        if let Screen::Ready(study) = &mut self.screen {
+            study.quality = match study.quality {
+                State::Pending(Stage::View) => State::Screened(Err(Error::Cancelled)),
+                State::Pending(Stage::Quality) => State::Finished(Err(Error::Cancelled)),
+                _ => return,
+            };
             self.quality_changed();
         }
     }
@@ -97,13 +152,19 @@ impl Viewer {
         let Screen::Ready(study) = &self.screen else {
             return;
         };
-        if self.analysis.busy() || study.quality != State::Pending {
+        let State::Pending(stage) = study.quality else {
+            return;
+        };
+        if self.analysis.busy() {
             return;
         }
         let cancel = self.analysis.start();
         let source = study.frame.source.clone();
         let worker = cx.background_executor().spawn(async move {
-            let result = quality::assess(&source, &cancel);
+            let result = match stage {
+                Stage::View => State::Screened(view::screen(&source, &cancel)),
+                Stage::Quality => State::Finished(quality::assess(&source, &cancel)),
+            };
             (source, result)
         });
         cx.spawn(async move |this, cx| {
@@ -118,15 +179,19 @@ impl Viewer {
     pub(super) fn finish_analysis(
         &mut self,
         source: &Arc<Radiograph>,
-        result: Result<Assessment, Error>,
+        result: State,
         cx: &mut Context<Self>,
     ) {
         if self.analysis.finish()
             && let Screen::Ready(study) = &mut self.screen
-            && study.quality == State::Pending
+            && matches!(
+                (study.quality, result),
+                (State::Pending(Stage::View), State::Screened(_))
+                    | (State::Pending(Stage::Quality), State::Finished(_))
+            )
             && Arc::ptr_eq(&study.frame.source, source)
         {
-            study.quality = State::Finished(result);
+            study.quality = result;
             self.quality_changed();
             cx.notify();
         }
@@ -183,14 +248,18 @@ fn caption(info: impl Into<SharedString>) -> Div {
         .child(text!(info.into()))
 }
 
-fn problem(error: Error) -> (&'static str, SharedString) {
+fn problem(error: Error, stage: Stage) -> (&'static str, SharedString) {
+    let screening = stage == Stage::View;
     match error {
-        Error::Missing => (
-            "Model unavailable",
-            format!("Install {} locally, then retry.", CONTRACT.filename).into(),
-        ),
+        Error::Missing => {
+            let (label, export) = match stage {
+                Stage::View => ("View model unavailable", &view::CONTRACT.export),
+                Stage::Quality => ("Model unavailable", &CONTRACT.export),
+            };
+            (label, format!("Install {} locally, then retry.", export.filename).into())
+        }
         Error::Incompatible => (
-            "Model rejected",
+            if screening { "View model rejected" } else { "Model rejected" },
             "Check the model version and file integrity.".into(),
         ),
         Error::Unsupported => {
@@ -207,9 +276,26 @@ fn problem(error: Error) -> (&'static str, SharedString) {
             "Inconclusive · Low contrast",
             "The original image has too little contrast. Display adjustments won’t change the result.".into(),
         ),
-        Error::Failed => ("Quality check failed", "No result is available. Try again.".into()),
+        Error::Failed => (if screening { "View check failed" } else { "Quality check failed" }, "No result is available. Try again.".into()),
         Error::Cancelled => ("Check cancelled", "No result was kept.".into()),
     }
+}
+
+fn projection(decision: Decision) -> (&'static str, SharedString) {
+    let label = match decision {
+        Decision::Pa => return (
+            "Likely PA chest X-ray.\nVerify upright adult PA and original orientation.",
+            "The view estimate can be wrong. Portable AP and mirrored images can pass. If unsure, close the panel.".into(),
+        ),
+        Decision::Ap => "Likely AP chest X-ray · Checks unavailable",
+        Decision::Lateral => "Likely lateral chest X-ray · Checks unavailable",
+        Decision::Other => "Unlikely chest X-ray · Checks unavailable",
+        Decision::Uncertain => "Image or view uncertain · Checks unavailable",
+    };
+    (
+        label,
+        "Only likely PA chest X-rays can proceed. No quality checks were run.".into(),
+    )
 }
 
 impl Study {
@@ -217,14 +303,15 @@ impl Study {
         let expanded = panel == Panel::Details;
         let status = div().id("quality-status").role(Role::Status);
         let (content, info): (_, SharedString) = match self.quality {
-            State::Unconfirmed => (
-                status.child(text!(
-                    "Upright adult PA chest X-ray in its original orientation?"
-                )),
-                "Checks inspiration and rotation locally. Strata can’t verify the anatomy or view."
-                    .into(),
+            State::Unscreened | State::Pending(Stage::View) => (
+                status.child(text!("Identifying view locally…")),
+                "Checking for a PA chest X-ray on the original image.".into(),
             ),
-            State::Pending => (
+            State::Screened(Ok(decision)) => {
+                let (label, hint) = projection(decision);
+                (status.child(text!(label)), hint)
+            }
+            State::Pending(Stage::Quality) => (
                 status.child(text!("Checking locally…")),
                 "Checking inspiration and rotation on the original image.".into(),
             ),
@@ -238,8 +325,12 @@ impl Study {
                     "Checks can miss problems or raise false alarms. No diagnosis or overall quality rating.".into(),
                 )
             }
+            State::Screened(Err(error)) => {
+                let (label, hint) = problem(error, Stage::View);
+                (status.child(text!(label)), hint)
+            }
             State::Finished(Err(error)) => {
-                let (label, hint) = problem(error);
+                let (label, hint) = problem(error, Stage::Quality);
                 (status.child(text!(label)), hint)
             }
         };
@@ -268,8 +359,12 @@ impl Study {
                     ))),
             )
             .child(content)
-            .when_some(self.quality.action(), |el, command| {
-                el.child(controls.button(command, Style::Preset, true))
+            .when_some(self.quality.action(), |el, action| {
+                el.child(controls.button(
+                    Command::Analysis(controls.viewer.analysis_revision, action),
+                    Style::Preset,
+                    true,
+                ))
             })
             .child(notice.border_t_1().border_color(rgb(BORDER)).pt(px(8.)))
     }

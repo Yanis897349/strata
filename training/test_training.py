@@ -46,6 +46,23 @@ class Training(unittest.TestCase):
                 fit.development(root, "rotation", [])
             self.assertIs(failure.exception.reason, Reason.EMPTY_PARTITION)
 
+    def test_optimizer_rejects_misaligned_or_empty_data_before_using_randomness(self) -> None:
+        cfg = fit.Config(epochs=1)
+        x = torch.zeros(2, 1, 64, 64)
+        y = torch.zeros(2, 2, 32, 32)
+        net = network.Masks()
+        with TemporaryDirectory() as folder:
+            for train, valid in (
+                ((x, y[:1]), (x, y)),
+                ((x, y), (x, y[0:1])),
+                ((x, y), (x[:0], y[:0])),
+            ):
+                with self.subTest(train=train[1].shape, valid=valid[1].shape):
+                    state = torch.get_rng_state()
+                    with self.assertRaises(PipelineError):
+                        fit.train(net, cfg, train, valid, Path(folder) / "resume.pt", "same")
+                    self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
     def test_rotation_index_is_invariant_to_reflection_with_exchanged_clavicles(self) -> None:
         logits = torch.full((1, 3, 128), -100.0)
         logits[0, [0, 1, 2], [40, 70, 58]] = 0.0
@@ -99,6 +116,9 @@ class Training(unittest.TestCase):
                 train("different")
             state = torch.load(resume, weights_only=True)
             key = next(iter(state["best"]))
+            optimizer = state["optimizer"]
+            (group,) = optimizer["param_groups"]
+            buffers = optimizer["state"]
             for corrupt in (
                 {"epoch": True},
                 {"history": [[0.25, float("nan")]]},
@@ -106,6 +126,14 @@ class Training(unittest.TestCase):
                 {"best": state["best"] | {key: torch.zeros(1)}},
                 {"model": state["model"] | {key: state["model"][key].double()}},
                 {"schedule": state["schedule"] | {"last_epoch": True}},
+                {"schedule": state["schedule"] | {"T_max": float(cfg.epochs)}},
+                {"optimizer": optimizer | {"param_groups": [group | {"lr": 0.0}]}},
+                {"optimizer": optimizer | {"param_groups": [group | {"weight_decay": 1.0}]}},
+                {
+                    "optimizer": optimizer
+                    | {"state": buffers | {0: buffers[0] | {"step": torch.tensor(0.0)}}}
+                },
+                {"rng": state["rng"][:8]},
             ):
                 with (
                     patch("fit.torch.load", return_value=state | corrupt),

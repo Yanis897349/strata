@@ -59,4 +59,8 @@ __pycache__/
 # Private research archives and exports.
 *.[zZ][iI][pP]
 *.[zZ][iI][pP].part
+*.[tT][gG][zZ]
+*.[tT][gG][zZ].part
+frontal.csv
+lateral.csv
 *.[oO][nN][nN][xX].data

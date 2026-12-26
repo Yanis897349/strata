@@ -7,14 +7,31 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 import artifact
 from contract import CONTRACT
+from view import contract as view
 
 
 class Storage(unittest.TestCase):
-    def test_private_workdir_cannot_be_created_inside_another_checkout(self) -> None:
+    def test_installing_a_view_export_is_independent_of_the_quality_export(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            export = view.load().export
+            source = root / export.filename
+            source.write_bytes(b"synthetic")
+            pin = replace(export, sha256=sha256(source.read_bytes()).hexdigest())
+            target = root / "local"
+            target.mkdir(mode=0o700)
+            (target / CONTRACT.export.filename).write_bytes(b"existing")
+            artifact.install(source, target, pin)
+            artifact.install(source, target, pin)
+            self.assertEqual((target / pin.filename).read_bytes(), b"synthetic")
+            self.assertEqual((target / CONTRACT.export.filename).read_bytes(), b"existing")
+
+    def test_private_workdir_cannot_be_created_inside_any_checkout(self) -> None:
+        with self.assertRaises(ValueError):
+            artifact.private_directory(Path(__file__).parent)
         with TemporaryDirectory() as folder:
             repo = Path(folder)
             (repo / ".git").touch()  # a worktree can use a file
@@ -27,36 +44,41 @@ class Storage(unittest.TestCase):
             root = Path(folder)
             source = root / "generated"
             source.write_bytes(b"example")
-            reviewed = replace(CONTRACT, sha256=sha256(source.read_bytes()).hexdigest())
+            reviewed = replace(CONTRACT.export, sha256=sha256(source.read_bytes()).hexdigest())
             target = root / "local"
-            with patch.object(artifact, "CONTRACT", reviewed):
-                artifact.install(source, target)
-                artifact.install(source, target)
-                (target / CONTRACT.filename).write_bytes(b"other")
-                with self.assertRaises(FileExistsError):
-                    artifact.install(source, target)
-                source.write_bytes(b"changed")
-                with self.assertRaises(ValueError):
-                    artifact.install(source, target)
-                self.assertEqual((target / CONTRACT.filename).read_bytes(), b"other")
+            artifact.install(source, target, reviewed)
+            artifact.install(source, target, reviewed)
+            (target / CONTRACT.export.filename).write_bytes(b"other")
+            with self.assertRaises(FileExistsError):
+                artifact.install(source, target, reviewed)
+            source.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                artifact.install(source, target, reviewed)
+            self.assertEqual((target / CONTRACT.export.filename).read_bytes(), b"other")
 
     def test_installer_checks_the_export_with_only_the_standard_library(self) -> None:
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / CONTRACT.filename).write_bytes(b"unreviewed")
-            # -S keeps the training environment's site-packages off the import path.
-            script = Path(__file__).with_name("run.py").resolve()
-            result = subprocess.run(
-                [sys.executable, "-EBS", script, "--root", root, "install"],
-                cwd=root,
-                env={"HOME": folder},
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.stderr.strip(), "install stopped. Unrecognized export.")
-            self.assertFalse((root / ".strata").exists())
+        script = Path(__file__).with_name("run.py").resolve()
+        for pin, command in (
+            (CONTRACT.export, ("install",)),
+            (view.load().export, ("view", "install")),
+        ):
+            with self.subTest(command=command), TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / pin.filename).write_bytes(b"unreviewed")
+                # -S keeps the training environment's site-packages off the import path.
+                result = subprocess.run(
+                    [sys.executable, "-EBS", script, "--root", root, *command],
+                    cwd=root,
+                    env={"HOME": folder},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(
+                    result.stderr.strip(), f"{command[0]} stopped. Unrecognized export."
+                )
+                self.assertFalse((root / ".strata").exists())
 
     def test_concurrent_run_stops_before_any_work_and_releases_on_failure(self) -> None:
         with TemporaryDirectory() as folder:
@@ -76,16 +98,15 @@ class Storage(unittest.TestCase):
             other.mkdir(mode=0o700)
             link = root / "models"
             link.symlink_to(other, target_is_directory=True)
-            reviewed = replace(CONTRACT, sha256=sha256(source.read_bytes()).hexdigest())
-            with patch.object(artifact, "CONTRACT", reviewed):
-                for target in (link, link / "nested", link / "a" / "b"):
-                    with self.assertRaises(ValueError):
-                        artifact.install(source, target)
-                self.assertFalse(list(other.iterdir()))
-                (other / ".git").mkdir()
+            reviewed = replace(CONTRACT.export, sha256=sha256(source.read_bytes()).hexdigest())
+            for target in (link, link / "nested", link / "a" / "b"):
                 with self.assertRaises(ValueError):
-                    artifact.install(source, other / "nested")
-                self.assertFalse((other / "nested").exists())
+                    artifact.install(source, target, reviewed)
+            self.assertFalse(list(other.iterdir()))
+            (other / ".git").mkdir()
+            with self.assertRaises(ValueError):
+                artifact.install(source, other / "nested", reviewed)
+            self.assertFalse((other / "nested").exists())
 
     def test_interrupted_pair_only_accepts_identical_bytes_and_commits_once(self) -> None:
         with TemporaryDirectory() as folder:

@@ -5,9 +5,12 @@ Strata is an offline chest X-ray research viewer built with Rust and
 DX DICOM image, or a grayscale PNG or JPEG. Adjust window and level, invert,
 pan and zoom without editing the file.
 
-An optional [local quality model](docs/models.md) checks inspiration and
-rotation on upright adult PA chest radiographs in 8-bit grayscale PNG format.
-We trained both estimators from scratch and run them on the CPU.
+Press `Q` on an eligible grayscale PNG to [identify the view](docs/view-v1.md)
+locally. Strata's 594 KiB classifier estimates whether the image is a chest
+X-ray and distinguishes PA, AP and lateral views. It can also report
+uncertainty. Only a likely PA can proceed to [inspiration and rotation
+checks](docs/quality-v1.md), after you confirm the upright adult PA view.
+Both graphs run on the CPU.
 
 **Research only.** These checks can miss problems. Strata makes no diagnosis,
 overall acceptability decision or recommendation to repeat an exposure.
@@ -30,10 +33,10 @@ right to widen the window, scroll to zoom and press `R` to reset. Press
 `?` for shortcuts or see the [viewer guide](docs/viewer.md) for controls,
 supported files and limits.
 
-For the optional checks, [install the reviewed export](docs/models.md#install-locally),
-open a supported image and press `Q`. Confirm the view before running the
-[quality checks](docs/viewer.md#image-quality). The [model card](docs/quality-v1.md)
-reports the internal test results and limitations.
+For [image quality](docs/viewer.md#image-quality), [install both reviewed
+exports](docs/models.md#install-locally). The weights stay private. Read the
+[data terms](docs/datasets.md#data-used-for-view-v1) before reproducing the
+noncommercial research run.
 
 Run `cargo verify` before sending changes. See [Contributing](CONTRIBUTING.md)
 for focused checks, [Architecture](docs/architecture.md) for the offline

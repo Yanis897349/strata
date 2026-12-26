@@ -279,7 +279,7 @@ impl Render for Viewer {
             cx,
             window,
             target: Some(&entity),
-            hovered: self.hovered,
+            viewer: self,
         };
         let root = div()
             .id("viewer")

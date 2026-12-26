@@ -184,6 +184,7 @@ pub(super) struct Viewer {
     // Display adjustments and quality checks cancel independently.
     display: Worker,
     analysis: Worker,
+    analysis_revision: assessment::Revision,
 }
 
 impl Viewer {
@@ -208,6 +209,7 @@ impl Viewer {
             picker: None,
             display: Worker::default(),
             analysis: Worker::default(),
+            analysis_revision: assessment::Revision::default(),
         }
     }
 

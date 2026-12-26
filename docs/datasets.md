@@ -1,8 +1,8 @@
 # Choosing chest X-ray data
 
-We used two public collections for the [quality v1 experiment](quality-v1.md).
-The remaining entries are candidates reviewed in December 2026. The desktop
-has no dataset client. Use generated images for development and keep research
+The [view](view-v1.md) and [quality](quality-v1.md) experiments have
+different reference labels. The desktop has no dataset client.
+Use generated images for development and keep research
 data in its own environment under the [model development rules](models.md#data-handling).
 
 ## Data used for quality v1
@@ -35,6 +35,58 @@ radiographs, private records or trained weights.
 The collections share highly similar images despite different resolutions
 and identifiers. See the [joint split audit](quality-v1.md#cohort-audit).
 Never use one as an external test of the other.
+
+## Data used for view v1
+
+The [source reader](../training/view/sources.py) pins the releases, reads
+images and the minimum required fields, and ignores provider code and
+weights. We group, reduce and normalize images, convert some research inputs
+and augment development data. Keep the images, derivatives, checkpoints and
+export private. This is a noncommercial research run. Review terms again for
+any change in use or distribution.
+
+- The **NIH Clinical Center** provided [ChestX-ray14](https://nihcc.app.box.com/v/ChestXray-NIHCC).
+  We used the [version 3 mirror](https://www.kaggle.com/datasets/nih-chest-xrays/data/versions/3),
+  its PA/AP metadata and its official test split. See the
+  [attribution requirements](https://docs.cloud.google.com/healthcare-api/docs/resources/public-datasets/nih-chest#license_and_attribution).
+  Xiaosong Wang, Yifan Peng, Le Lu, Zhiyong Lu, Mohammadhadi Bagheri and
+  Ronald Summers, [ChestX-ray8](https://openaccess.thecvf.com/content_cvpr_2017/html/Wang_ChestX-ray8_Hospital-Scale_Chest_CVPR_2017_paper.html),
+  IEEE CVPR 2017, pp. 3462–3471.
+- **Indiana University hospital network** via [Open-i](https://openi.nlm.nih.gov/faq),
+  National Library of Medicine, National Institutes of Health, Bethesda,
+  MD, USA. [Demner-Fushman et al.](https://doi.org/10.1093/jamia/ocv080)
+  describe the collection. [Xue et al.](https://lhncbc.nlm.nih.gov/CHRB/CHRB-resources.html)
+  supplied visually assigned frontal/lateral labels. A frontal label alone
+  cannot supervise PA versus AP. [Open-i terms](https://openi.nlm.nih.gov/contactus)
+  specify [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/).
+  Keep processing local and [do not distribute adaptations](https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode.en#s2a1).
+
+The following sources use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Keep the source, creator, license and change notices together.
+
+- **Other anatomy during development.** [FracAtlas v7](https://doi.org/10.6084/m9.figshare.22363012.v7)
+  by [Abedeen et al.](https://doi.org/10.1038/s41597-023-02432-4) provides
+  musculoskeletal images for training only. [GRAZPEDWRI-DX v2](https://doi.org/10.6084/m9.figshare.14825193.v2)
+  by [Nagy et al.](https://doi.org/10.1038/s41597-022-01328-z) provides wrist
+  images from the first image archive for selection and calibration only.
+- **PA and lateral transfer.** Vladimir Udodov and Maria Zamyshevskaya,
+  Siberian State Medical University, released the Tomsk frontal and lateral
+  series in January 2026. We used the projection suffixes in both normal
+  parts [one](https://doi.org/10.5281/zenodo.18241127) and
+  [two](https://doi.org/10.5281/zenodo.18241472) and both pneumonia parts
+  [one](https://doi.org/10.5281/zenodo.18241541) and
+  [two](https://doi.org/10.5281/zenodo.18241637). The two Thai collections
+  above contribute only eligible development images surviving joint grouping.
+- **AP transfer.** [TAIX-Ray](https://doi.org/10.57967/hf/7823) by
+  [Truhn et al.](https://doi.org/10.1038/s41597-026-07271-7) uses bedside AP
+  acquisition at University Hospital RWTH Aachen. We read the first test
+  shard of the 512 release, only the image and grouping columns. AP is a
+  protocol-level reference.
+- **Anatomy transfer.** Abir Mahmud, [A Multi-Class X-ray Image Dataset for
+  Human Anatomy Classification, v1](https://doi.org/10.17632/dpzwsncw97.1).
+  The chest directory has no projection labels. Six other directories
+  provide non-chest radiographs. Patient grouping and upstream collection
+  history are unavailable, so independence from other data is uncertain.
 
 ## Decide what the data must test
 

@@ -10,8 +10,10 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from contract import CONTRACT
+from contract import Export
 from errors import PipelineError, Reason
+
+MAX_RECORD_BYTES = 16 << 20
 
 
 def private_directory(directory: Path) -> Path:
@@ -54,7 +56,7 @@ def exclusive(root: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def read_file(path: Path, limit: int = CONTRACT.max_model_bytes) -> bytes:
+def read_file(path: Path, limit: int = MAX_RECORD_BYTES) -> bytes:
     if not path.is_file(follow_symlinks=False):
         raise PipelineError(Reason.INVALID_FILE)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -68,9 +70,9 @@ def read_file(path: Path, limit: int = CONTRACT.max_model_bytes) -> bytes:
     return payload
 
 
-def reviewed_graph(path: Path) -> bytes:
-    payload = read_file(path)
-    if sha256(payload).hexdigest() != CONTRACT.sha256:
+def reviewed_graph(path: Path, export: Export) -> bytes:
+    payload = read_file(path, export.max_model_bytes)
+    if sha256(payload).hexdigest() != export.sha256:
         raise PipelineError(Reason.UNKNOWN_EXPORT)
     return payload
 
@@ -87,6 +89,16 @@ def json_bytes(record: object) -> bytes:
     return (json.dumps(record, indent=2, allow_nan=False) + "\n").encode()
 
 
+def digest(value: object) -> str:
+    """Compare JSON values independent of field order, preserving numeric types."""
+    return sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def records_digest(*records: bytes) -> str:
+    """Bind the exact published bytes in a fixed order, including record boundaries."""
+    return sha256(b"".join(sha256(blob).digest() for blob in records)).hexdigest()
+
+
 def publish_pair(first: Path, payload: bytes, final: Path, commit: bytes) -> None:
     """Publish the completion marker last. An interrupted first step can be reused
     only when reproducing the exact same bytes."""
@@ -100,13 +112,13 @@ def publish_pair(first: Path, payload: bytes, final: Path, commit: bytes) -> Non
     publish(final, commit)
 
 
-def install(source: Path, directory: Path) -> None:
-    payload = reviewed_graph(source)
-    target = private_directory(directory) / CONTRACT.filename
+def install(source: Path, directory: Path, export: Export) -> None:
+    payload = reviewed_graph(source, export)
+    target = private_directory(directory) / export.filename
     if target.exists(follow_symlinks=False):
         if not target.is_file(follow_symlinks=False) or target.stat().st_size != len(payload):
             raise FileExistsError
-        if read_file(target) != payload:
+        if read_file(target, export.max_model_bytes) != payload:
             raise FileExistsError
         return
     publish(target, payload)

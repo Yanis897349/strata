@@ -1,6 +1,7 @@
 """Check decision thresholds, resampling and baseline estimates."""
 
 import unittest
+from itertools import pairwise
 
 import numpy as np
 
@@ -32,6 +33,29 @@ class Metrics(unittest.TestCase):
         labels = np.array([False, True])
         threshold = np.float32(metrics.cutoff(labels, scores))
         np.testing.assert_array_equal(scores >= threshold, labels)
+
+    def test_sweeping_scores_matches_independent_exhaustive_thresholds(self) -> None:
+        rng = np.random.default_rng(3)
+        for dtype in (np.float32, np.float64):
+            for _ in range(50):
+                scores: metrics.Scores = rng.integers(-8, 8, size=100).astype(dtype)
+                truth = rng.random(100) < 0.3
+                a = int(truth.sum())
+                b = len(truth) - a
+                values = np.unique(scores)
+                # Enumerate every threshold, including ties in both criteria.
+                options = []
+                for low, high in pairwise(values):
+                    threshold = float((low + high) / 2)
+                    tp = int(np.sum(scores[truth] >= threshold))
+                    tn = int(np.sum(scores[~truth] < threshold))
+                    options.append((-(tp * b + tn * a), abs(tp * b - tn * a), threshold))
+                self.assertEqual(metrics.cutoff(truth, scores), min(options)[2])
+            small = np.finfo(dtype).smallest_subnormal
+            for low in (-small, dtype(0), 2 * small):
+                pair: metrics.Scores = np.array([low, np.nextafter(low, dtype(1))], dtype)
+                labels = np.array([False, True])
+                self.assertEqual(metrics.cutoff(labels, pair), pair[1])
 
     def test_total_or_class_specific_abstention_preserves_denominators(self) -> None:
         labels = np.array([True, False])

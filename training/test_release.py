@@ -129,9 +129,12 @@ class Release(unittest.TestCase):
                 rules = replace(
                     CONTRACT.verification, validation_sha256=release.validation_digest(frozen)
                 )
-                reviewed = replace(CONTRACT, sha256=frozen["sha256"], verification=rules)
+                reviewed = replace(
+                    CONTRACT,
+                    export=replace(CONTRACT.export, sha256=frozen["sha256"]),
+                    verification=rules,
+                )
                 with (
-                    patch.object(artifact, "CONTRACT", reviewed),
                     patch.object(release, "CONTRACT", reviewed),
                 ):
                     verified = release.reviewed_release(root, require_current=True)

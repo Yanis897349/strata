@@ -34,8 +34,13 @@ or guarantee erasure of process or GPU memory.
 
 ## Ingestion
 
-[Imaging](../core/src/imaging/mod.rs) reads one regular file in bounded
-chunks and dispatches by content. It checks the file and dimension limits
+[Imaging](../core/src/imaging/mod.rs) and model loading share a
+[bounded reader](../core/src/file.rs). It checks a regular file before and
+after opening, supports cancellation between blocks and rejects changed
+lengths. A selected image can follow a file link. An installed model must
+be a regular file at the specified path. On Unix the open itself is
+nonblocking and refuses a final symlink for a model.
+Imaging dispatches by content and checks the file and dimension limits
 before allocating sample buffers. The desktop embeds the [image rules](../core/image-rules.json)
 at build time. Python reads the same file when preprocessing images. A
 [Part 10 prefix](https://dicom.nema.org/medical/dicom/current/output/chtml/part10/chapter_7.html)
@@ -235,23 +240,39 @@ image expanded for display cannot enter as native 8-bit. Eligibility belongs
 to the study. Display settings, textures, metadata text and file paths never
 enter the graph.
 
-Rust embeds the [same contract](../training/quality-v1.json) Python reads
-for input geometry, plausibility limits, rotation cutoff and artifact
-identity. The inspiration cutoff comes from the graph. Only explicit
-confirmation in the [quality panel](../src/viewer/assessment.rs) starts
-a check. Read a local regular file of at most 16 MiB from an absolute path,
-compare its SHA-256 with the compiled pin and give those same bytes to
-[RTen](https://docs.rs/rten/0.28.0/rten/struct.Model.html).
-The ONNX graph is self-contained. This keeps inference in Rust, with one CPU
-thread for graph execution, no Python process, runtime download or model
-discovery. Training and the private evaluation probe are separate tools.
+The [quality panel](../src/viewer/assessment.rs) starts a
+[view screen](../core/src/quality/view.rs) on first opening with an eligible image.
+Only a likely PA can offer confirmation. Only confirmation or a retry of
+that confirmed check can load the quality graph. Missing, rejected, failed
+and uncertain screens block measurements. Closing a completed screen and
+reopening it reuses the decision for that image. Confirmation, retry and
+cancellation carry a revision that changes on every panel opening and
+analysis transition. Display edits leave it unchanged. The viewer checks
+the revision, visible panel and action allowed by the current stage
+together. Even a second opening of the same file requires fresh confirmation.
+
+Rust embeds the [quality contract](../training/quality-v1.json) for input
+geometry, plausibility limits and the rotation cutoff. The inspiration
+cutoff comes from the graph. The [view contract](../training/view-v1.json)
+sets separate positive and negative thresholds for chest, frontal and PA.
+An uncertain parent blocks all finer decisions. Both contracts identify
+one specific export. The [runtime](../core/src/quality/runtime.rs) reads
+a regular file from an absolute local path, bounded to 2 MiB for view or
+16 MiB for quality. It checks the compiled SHA-256 pin and passes the same
+bytes to [RTen](https://docs.rs/rten/0.28.0/rten/struct.Model.html).
+Before inference it requires a single FP32 input and output with the
+expected names and fixed shapes. It checks the actual result shape and
+values before returning a decision or measurement.
+Each ONNX graph is self-contained, with one CPU thread, no Python process,
+runtime download or model discovery. Training and the private evaluation
+probe are separate tools.
 
 Display and analysis use the same [worker lifecycle](../src/viewer.rs)
 with independent cancellation tokens. Check for cancellation between rows
 and around blocking operations. A running kernel can finish after
 cancellation. Hold the slot until its callback returns and accept the
-result only for the original source, a live token and a pending request.
-A later confirmation can wait in the new study. Replacing the selection
+result only for the original source, a live token and the matching stage.
+A new study's screen can wait for the worker. Replacing the selection
 drops the prior result. Closing the panel cancels pending work and preserves
 completed checks for that image.
 

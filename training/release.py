@@ -1,6 +1,5 @@
 """Publish a frozen graph and verify its identity before any inference or timing."""
 
-import json
 from collections.abc import Mapping
 from dataclasses import asdict
 from hashlib import sha256
@@ -115,7 +114,7 @@ def load_model(root: Path, hashes: list[str], cutoff: float) -> Quality:
 def validation_digest(frozen: Mapping[str, object]) -> str:
     # Code and environment are checked separately from the scientific choices.
     choices = {key: frozen.get(key) for key in ("checkpoints", "thresholds", "validation")}
-    return sha256(json.dumps(choices, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return artifact.digest(choices)
 
 
 def reviewed_release(root: Path, *, require_current: bool = False) -> Reviewed:
@@ -125,7 +124,7 @@ def reviewed_release(root: Path, *, require_current: bool = False) -> Reviewed:
     rules = CONTRACT.verification
     # The original release predates this verifier. Only its exact three records
     # can be used for generated checks across revisions, never for a new test.
-    identity = sha256(b"".join(sha256(b).digest() for b in (blob, *training.values()))).hexdigest()
+    identity = artifact.records_digest(blob, *training.values())
     published = identity == rules.published_records_sha256
     if published and require_current:
         raise PipelineError(Reason.ARCHIVED_EVALUATION)
@@ -138,7 +137,7 @@ def reviewed_release(root: Path, *, require_current: bool = False) -> Reviewed:
     checkpoints = check_training(training, environment, published=published)
     thresholds = frozen.get("thresholds")
     if (
-        frozen.get("sha256") != CONTRACT.sha256
+        frozen.get("sha256") != CONTRACT.export.sha256
         or validation_digest(frozen) != rules.validation_sha256
         or frozen.get("environment") != environment
         or frozen.get("checkpoints") != checkpoints
@@ -160,15 +159,20 @@ def reviewed_release(root: Path, *, require_current: bool = False) -> Reviewed:
         reviewed[task] = evaluate.Thresholds(
             spatial=row["spatial"], border=row["border"], model=row["model"]
         )
-    artifact.reviewed_graph(root / CONTRACT.filename)
-    return Reviewed(sha256=CONTRACT.sha256, checkpoints=checkpoints, thresholds=reviewed)
+    artifact.reviewed_graph(root / CONTRACT.export.filename, CONTRACT.export)
+    return Reviewed(sha256=CONTRACT.export.sha256, checkpoints=checkpoints, thresholds=reviewed)
 
 
 def frozen_model(root: Path, frozen: Reviewed) -> Quality:
     return load_model(root, frozen["checkpoints"], frozen["thresholds"]["inspiration"]["model"])
 
 
-def export(net: Quality) -> bytes:
+def export(
+    net: torch.nn.Module,
+    *,
+    output_name: str = "measurements",
+    shape: tuple[int, int] = OUTPUT_SHAPE,
+) -> bytes:
     import onnx
 
     example = torch.zeros(INPUT_SHAPE)
@@ -179,7 +183,7 @@ def export(net: Quality) -> bytes:
         opset_version=20,
         external_data=False,
         input_names=["image"],
-        output_names=["measurements"],
+        output_names=[output_name],
         verbose=False,
     )
     if program is None:
@@ -187,11 +191,11 @@ def export(net: Quality) -> bytes:
     graph = program.model_proto
     # ONNX permits dynamic shapes and other precisions. The desktop accepts
     # exactly one fixed-size FP32 image and one row of FP32 measurements.
-    for ports, name, shape in (
+    for ports, name, dimensions in (
         (graph.graph.input, "image", INPUT_SHAPE),
-        (graph.graph.output, "measurements", OUTPUT_SHAPE),
+        (graph.graph.output, output_name, shape),
     ):
-        expected = onnx.helper.make_tensor_type_proto(onnx.TensorProto.FLOAT, shape)
+        expected = onnx.helper.make_tensor_type_proto(onnx.TensorProto.FLOAT, dimensions)
         if len(ports) != 1 or ports[0].name != name or ports[0].type != expected:
             raise PipelineError(Reason.GRAPH_INTERFACE)
     # Remove exporter stack traces, including machine-specific source paths.
@@ -231,7 +235,7 @@ def freeze(root: Path) -> Frozen:
         validation[task], thresholds[task] = evaluate.report(root, task, rows, net)
     net.cutoff.fill_(thresholds["inspiration"]["model"])
     graph = export(net)
-    if not 0 < len(graph) <= CONTRACT.max_model_bytes:
+    if not 0 < len(graph) <= CONTRACT.export.max_model_bytes:
         raise PipelineError(Reason.GRAPH_SIZE)
     frozen = Frozen(
         sha256=sha256(graph).hexdigest(),
@@ -243,7 +247,7 @@ def freeze(root: Path) -> Frozen:
         environment=environment,
     )
     artifact.publish_pair(
-        root / CONTRACT.filename, graph, root / "frozen.json", artifact.json_bytes(frozen)
+        root / CONTRACT.export.filename, graph, root / "frozen.json", artifact.json_bytes(frozen)
     )
     return frozen
 

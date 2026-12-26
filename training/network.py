@@ -111,14 +111,25 @@ def field(image: Tensor, task: Task) -> Tensor:
             x = F.avg_pool2d(image, 2)
         case "rotation":
             x = image[:, :, :FIELD, OFFSET : OFFSET + FIELD]
+    return standardize(x)
 
-    # Two 256-element reductions keep FP32 roundoff small across backends.
+
+def standardize(x: Tensor) -> Tensor:
+    # Two spatial reductions keep FP32 roundoff small across backends.
     # A flat 65,536-element reduction produced different landmark positions.
     def mean(plane: Tensor) -> Tensor:
         return plane.mean(3, keepdim=True).mean(2, keepdim=True)
 
     centered = x - mean(x)
     return centered / (mean(centered.square()) + 1e-4).sqrt()
+
+
+def check_input(image: Tensor) -> None:
+    if image.shape != INPUT_SHAPE or image.dtype != torch.float32 or image.device.type != "cpu":
+        raise PipelineError(Reason.INVALID_MODEL_INPUT)
+    low, high = torch.aminmax(image)
+    if not (low >= 0 and high <= 1):
+        raise PipelineError(Reason.INVALID_MODEL_INPUT)
 
 
 def augment(image: Tensor, target: Tensor, task: Task) -> tuple[Tensor, Tensor]:
@@ -212,11 +223,7 @@ class Quality(nn.Module):
         """Run CPU inference and validate the full batch before selecting its only row."""
         if self.training:
             raise PipelineError(Reason.TRAINING_MODE)
-        if image.shape != INPUT_SHAPE or image.dtype != torch.float32 or image.device.type != "cpu":
-            raise PipelineError(Reason.INVALID_MODEL_INPUT)
-        low, high = torch.aminmax(image)
-        if not (low >= 0 and high <= 1):
-            raise PipelineError(Reason.INVALID_MODEL_INPUT)
+        check_input(image)
         output: Tensor = self(image)
         if (
             output.shape != OUTPUT_SHAPE

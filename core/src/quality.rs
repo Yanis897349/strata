@@ -1,28 +1,49 @@
 //! Adult upright PA research checks, independent of GPUI and display state.
-use std::{
-    env,
-    fs::{self, File},
-    io::Read,
-    path::{Path, PathBuf},
-    sync::{
-        Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
-    },
+mod runtime;
+pub mod view;
+
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicBool, Ordering},
 };
 
-use rten::{Dimension, Model, RunOptions, ThreadPool, ValueView};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::imaging::{Radiograph, Source};
 
+/// Identity and read limit of a self-contained ONNX file.
+#[derive(Deserialize)]
+pub struct Export {
+    pub filename: String,
+    #[serde(deserialize_with = "digest")]
+    sha256: [u8; 32],
+    max_model_bytes: u64,
+}
+
+fn digest<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<[u8; 32], D::Error> {
+    let text = String::deserialize(input)?;
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(serde::de::Error::custom("invalid SHA-256 pin"));
+    }
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte =
+            u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(serde::de::Error::custom)?;
+    }
+    Ok(bytes)
+}
+
 /// The same release contract controls preprocessing, decisions and installation
 /// in Python. Only the graph itself is read from the user's machine.
 #[derive(Deserialize)]
 pub struct Contract {
-    pub filename: &'static str,
-    sha256: &'static str,
-    max_model_bytes: u64,
+    #[serde(flatten)]
+    pub export: Export,
     pub side: usize,
     pub max_aspect: [u32; 2],
     min_stddev: u64,
@@ -111,7 +132,7 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 }
 
 /// Check format and geometry only. Contrast requires [`prepare`], and the
-/// viewer still requires confirmation of the view before starting any work.
+/// viewer requires a PA screen and confirmation before estimating quality.
 pub fn supports(image: &Radiograph) -> bool {
     let (width, height) = image.dimensions();
     let [major, minor] = CONTRACT.max_aspect;
@@ -182,19 +203,7 @@ pub fn prepare(image: &Radiograph, cancel: &AtomicBool) -> Result<Input> {
     Ok(Input(input))
 }
 
-fn installed_path() -> Result<PathBuf> {
-    match env::var_os("STRATA_QUALITY_MODEL") {
-        Some(path) => Ok(path.into()),
-        None => env::home_dir()
-            .map(|home| home.join(".strata/models").join(CONTRACT.filename))
-            .ok_or(Error::Missing),
-    }
-}
-
-pub struct Network {
-    graph: Model,
-    pool: Arc<ThreadPool>,
-}
+pub struct Network(runtime::Graph<6>);
 
 impl Network {
     /// Load only the locally installed export pinned by [`CONTRACT`].
@@ -202,79 +211,20 @@ impl Network {
     /// # Errors
     /// Reports a missing or incompatible model, read failure or cancellation.
     pub fn installed(cancel: &AtomicBool) -> Result<Self> {
-        Self::load(&installed_path()?, cancel)
+        runtime::Graph::installed(
+            &CONTRACT.export,
+            "STRATA_QUALITY_MODEL",
+            "measurements",
+            cancel,
+        )
+        .map(Self)
     }
 
-    /// Read only an explicitly installed, trusted export. Hash the same bounded
-    /// buffer passed to RTen. There is no external weights or URL resolver.
-    fn load(path: &Path, cancel: &AtomicBool) -> Result<Self> {
-        check(cancel)?;
-        if !path.is_absolute() {
-            return Err(Error::Incompatible);
-        }
-        #[cfg(windows)]
-        if !matches!(
-            path.components().next(),
-            Some(std::path::Component::Prefix(p))
-                if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
-        ) {
-            return Err(Error::Incompatible);
-        }
-        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-            return Err(Error::Missing);
-        }
-        let file = File::open(path).map_err(|_| Error::Missing)?;
-        let meta = file.metadata().map_err(|_| Error::Missing)?;
-        if !meta.is_file() || !(1..=CONTRACT.max_model_bytes).contains(&meta.len()) {
-            return Err(Error::Incompatible);
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(CONTRACT.max_model_bytes + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::Failed)?;
-        check(cancel)?;
-        let digest: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect();
-        if bytes.len() as u64 != meta.len() || digest != CONTRACT.sha256 {
-            return Err(Error::Incompatible);
-        }
-        let graph = Model::load(bytes).map_err(|_| Error::Incompatible)?;
-        if graph.input_ids().len() != 1
-            || graph.output_ids().len() != 1
-            || graph.input_shape(0).as_deref() != Some(&CONTRACT.shape().map(Dimension::Fixed))
-        {
-            return Err(Error::Incompatible);
-        }
-        Ok(Self {
-            graph,
-            pool: Arc::new(ThreadPool::with_num_threads(1)),
-        })
-    }
-
-    /// A graph call is indivisible. Discard a cancelled result even if the
-    /// kernel completed successfully.
-    ///
     /// # Errors
-    /// Rejects incompatible shapes, failed execution and invalid measurements.
-    /// Cancellation returns [`Error::Cancelled`] without any measurements.
+    /// Rejects incompatible shapes, failed execution, invalid measurements
+    /// and cancellation without publishing an assessment.
     pub fn predict(&self, input: &Input, cancel: &AtomicBool) -> Result<Output> {
-        check(cancel)?;
-        let input = ValueView::from_shape(CONTRACT.shape(), &input.0).map_err(|_| Error::Failed)?;
-        let opts = RunOptions::default().with_thread_pool(Some(Arc::clone(&self.pool)));
-        let output = self
-            .graph
-            .run_one(input.into(), Some(opts))
-            .map_err(|_| Error::Failed)?;
-        check(cancel)?;
-        let ([1, 6], values) = output
-            .into_shape_vec::<f32, 2>()
-            .map_err(|_| Error::Failed)?
-        else {
-            return Err(Error::Incompatible);
-        };
-        Output::new(values.try_into().map_err(|_| Error::Incompatible)?)
+        Output::new(self.0.predict(input, cancel)?)
     }
 }
 

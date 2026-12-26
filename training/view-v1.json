@@ -1,0 +1,17 @@
+{
+  "filename": "view-v1.onnx",
+  "sha256": "c9a2612ce3710525ed991392ee083b83cb6a3cc76cfebc4c9052c89aa14f8f74",
+  "max_model_bytes": 2097152,
+  "thresholds": {
+    "chest": 0.95,
+    "other": 0.1,
+    "frontal": 0.9,
+    "lateral": 0.1,
+    "pa": 0.8,
+    "ap": 0.2
+  },
+  "validation_sha256": "d6e39ede0cfe1e86ed052e6cb71f2bdadba334390e54e85fba9f70a998b43822",
+  "published_records_sha256": "9e9f357244b7b7ed96f61e684bad0a179c3c99e868a01504d8311fc9c7c9f02d",
+  "reproduction_sha256": "3b1e391394de186f87dfaf3558cf9671e5449b6f3f10b7e172d29abad9414058",
+  "published_audit_sha256": "94434adace1515b0f25858d36046b689ac9fe8f44228bccf8d05771b5d676fd9"
+}

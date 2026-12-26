@@ -5,6 +5,7 @@ use gpui::{
 
 use super::{
     Viewer,
+    assessment::{Action, Stage},
     interaction::{Command, WindowStep},
     ui::{BORDER, FG, PANEL, STAGE, row},
 };
@@ -121,24 +122,34 @@ impl Command {
             ),
             Quality => (
                 "Quality",
-                "Inspiration and rotation for adult PA X-rays",
+                "Identify the view before checking inspiration and rotation",
                 Some(
                     "M3 9V5a2 2 0 0 1 2-2h4 M15 3h4a2 2 0 0 1 2 2v4 M21 15v4a2 2 0 0 1-2 2h-4 M9 21H5a2 2 0 0 1-2-2v-4 M6 12h3l2-5 3 10 2-5h2",
                 ),
             ),
-            ConfirmQuality => (
-                "Confirm & check",
-                "Confirm the upright adult PA view and check inspiration and rotation locally",
+            Analysis(_, Action::Confirm) => (
+                "Confirm PA & check",
+                "Confirm an upright adult PA chest X-ray and check inspiration and rotation locally",
                 None,
             ),
-            RetryQuality => ("Retry check", "Run the local checks again", None),
+            Analysis(_, Action::Retry(Stage::View)) => {
+                ("Retry view", "Identify the view again", None)
+            }
+            Analysis(_, Action::Retry(Stage::Quality)) => {
+                ("Retry check", "Run the local checks again", None)
+            }
             QualityDetails => (
                 "Quality details",
                 "Hide quality details",
                 Some("M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18 M12 11v5 M12 7.8v.2"),
             ),
             CloseQuality => ("Close quality", "Return to the viewer", Some(CLOSE)),
-            CancelQuality => ("Cancel check", "Stop the quality check", Some(CLOSE)),
+            Analysis(_, Action::Cancel(Stage::View)) => {
+                ("Cancel view", "Stop identifying the view", Some(CLOSE))
+            }
+            Analysis(_, Action::Cancel(Stage::Quality)) => {
+                ("Cancel check", "Stop the quality check", Some(CLOSE))
+            }
             Shortcuts => (
                 "Shortcuts",
                 SHORTCUTS_TITLE,
@@ -225,7 +236,7 @@ pub(super) struct Controls<'a> {
     pub cx: &'a App,
     pub window: &'a Window,
     pub target: Option<&'a Entity<Viewer>>,
-    pub hovered: Option<Command>,
+    pub viewer: &'a Viewer,
 }
 
 // A critically damped spring retargets on quick reversals and honors reduced motion.
@@ -263,8 +274,13 @@ impl Controls<'_> {
             _ => 6.,
         };
         let icon_only = !show_label && path.is_some();
+        // Expire pointer and keyboard state along with the action.
+        let id: gpui::ElementId = match command {
+            Command::Analysis(revision, _) => (label, revision.0).into(),
+            _ => label.into(),
+        };
         let button = row()
-            .id(label)
+            .id(id)
             .relative()
             .flex_none()
             .justify_center()
@@ -292,7 +308,7 @@ impl Controls<'_> {
         };
         let description = hint.unwrap_or_else(|| description.into());
         let shortcut = command.shortcut(self.cx);
-        let hover = self.hovered == Some(command);
+        let hover = self.viewer.hovered == Some(command);
         let button = button
             .debug_selector(move || label.to_owned())
             .role(Role::Button)

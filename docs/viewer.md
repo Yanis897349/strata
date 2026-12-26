@@ -60,14 +60,24 @@ means the previous rendering is still visible.
 
 ## Image quality
 
-After [local installation](models.md#install-locally), open an **upright adult
-posteroanterior (PA)** chest X-ray in its original orientation. Press `Q`,
-check the view and choose **Confirm & check**. Strata cannot verify the age,
-projection, anatomy or orientation for you. Even a non-radiograph can produce
-measurements. Keep pediatric, portable AP, supine and lateral views out of
-this workflow.
+After [local installation](models.md#install-locally), press `Q` to open
+**Image quality**. On an eligible image, Strata first estimates whether
+it is a chest X-ray and identifies the view locally. Opening a file alone
+does not run a model.
 
-Quality v1 accepts native 8-bit grayscale PNGs with square pixels, at least
+- **Likely PA** means the model favors a posteroanterior chest view.
+  Verify that this is an **upright adult PA chest X-ray in its original
+  orientation** before choosing **Confirm PA & check**. If unsure, close the panel.
+- A likely anteroposterior (AP) or lateral view, an unlikely chest X-ray,
+  or an uncertain result stops here. No inspiration or rotation check runs.
+
+The [view estimate](view-v1.md) can be wrong. It cannot establish age,
+posture, orientation or suitability. A portable AP, pediatric image or even
+a non-radiograph could still reach the confirmation step. Mirroring left
+and right preserved the PA result on nearly all admitted PAs in the
+[calibration experiment](view-v1.md#development-results).
+
+Both models accept native 8-bit grayscale PNGs with square pixels, at least
 512 pixels on both axes and a width-to-height ratio from 3:4 to 4:3.
 Absent pixel spacing defaults to square. The viewer accepts more formats
 than the model. DICOM, JPEG, packed PNG, 16-bit PNG and **Test pattern**
@@ -94,13 +104,16 @@ a diagnosis, a need for another exposure or overall image quality.
 See the [evidence and limitations](quality-v1.md).
 
 Missing or damaged models and failed checks produce no measurement.
-After installing or repairing the model, select **Retry check**.
+After installing or repairing the relevant model, select **Retry view**
+to repeat screening or **Retry check** to repeat a previously confirmed check.
 An unsupported or low-contrast image cannot be retried by changing the
 display. Open another eligible image to run a new check.
 
-**Cancel check**, closing the panel or switching to the inspector with `D`
-discards a pending result. Reopen the panel to see a completed check. Opening
-another image clears it. Strata keeps results in memory only.
+Use **Cancel view** during screening or **Cancel check** during assessment.
+Closing the panel or switching to the inspector with `D` also discards a
+pending result. Reopen the panel to see a completed check. Opening a file
+again clears the result and requires fresh confirmation. Strata keeps
+results in memory only.
 
 ## Supported files
 

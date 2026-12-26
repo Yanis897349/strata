@@ -12,7 +12,7 @@ class Reason(Enum):
     FILE_LENGTH = "Unexpected file length"
     UNKNOWN_EXPORT = "Unrecognized export"
 
-    INVALID_CONTRACT = "Invalid quality release contract"
+    INVALID_CONTRACT = "Invalid model release contract"
 
     UNKNOWN_PARTITION = "Unknown partition"
     ARCHIVE_LENGTH = "Archive length mismatch"
@@ -31,6 +31,9 @@ class Reason(Enum):
     PNG_LENGTH = "Invalid PNG length or end marker"
     UNSUPPORTED_PNG = "Unsupported PNG"
     TRAILING_PNG_DATA = "Trailing PNG data"
+    INVALID_EXIF = "Invalid image orientation metadata"
+    INVALID_JPEG = "Invalid or unsupported JPEG"
+    PNG_PROFILE = "Unsupported PNG text profile"
     PNG_PRESENTATION = "Unsupported PNG presentation"
     NON_SQUARE_PIXELS = "Non-square pixels"
     PNG_ENCODING = "Unsupported PNG encoding"
