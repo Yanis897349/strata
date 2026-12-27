@@ -14,6 +14,9 @@ Both graphs run on the CPU.
 
 **Research only.** These checks can miss problems. Strata makes no diagnosis,
 overall acceptability decision or recommendation to repeat an exposure.
+In a [cross-hospital comparison](docs/view-v2.md#external-results), view v1
+offered PA confirmation on 306 of 2,588 AP research conversions. View v2
+missed the PA and lateral targets and remains outside the viewer.
 
 ## Run locally
 

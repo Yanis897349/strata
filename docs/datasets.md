@@ -1,7 +1,8 @@
 # Choosing chest X-ray data
 
-The [view](view-v1.md) and [quality](quality-v1.md) experiments have
-different reference labels. The desktop has no dataset client.
+The [view v1](view-v1.md), [view v2](view-v2.md) and
+[quality](quality-v1.md) experiments use different mixes of reference
+labels. The desktop has no dataset client.
 Use generated images for development and keep research
 data in its own environment under the [model development rules](models.md#data-handling).
 
@@ -88,12 +89,97 @@ Keep the source, creator, license and change notices together.
   provide non-chest radiographs. Patient grouping and upstream collection
   history are unavailable, so independence from other data is uncertain.
 
+## Data used for view v2
+
+The [experiment](view-v2.md) retains the original development and regression
+sources above. The following additions are for local, noncommercial research.
+Preserve the applicable terms, acknowledgements and change notices. The
+repository contains no data, grouping keys or model weights. Do not redistribute
+these releases or their derivatives. No source endorses Strata.
+
+### Additional development sources
+
+- **Bedside AP.** The [TAIX-Ray dataset card](https://huggingface.co/datasets/TLAIM/TAIX-Ray/blob/main/README.md)
+  and [Truhn et al.](https://doi.org/10.1038/s41597-026-07271-7) describe the
+  Aachen release, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+  Use six 512-pixel training shards at the [pinned revision](../training/view2/bedside.py).
+  Only the split, patient grouping key and image are needed. The first
+  test shard remains a regression set. Aachen is now a development site.
+- **Outpatient PA.** The [NLM collection](https://lhncbc.nlm.nih.gov/LHC-publications/pubs/TuberculosisChestXrayDatasets.html)
+  comes from the National Library of Medicine, National Institutes of
+  Health, Bethesda, MD, USA and Shenzhen No. 3 People's Hospital, Guangdong
+  Medical College, Shenzhen, China. See [Jaeger et al. on the data](https://pubmed.ncbi.nlm.nih.gov/25525580/),
+  [Jaeger et al. on screening](https://pubmed.ncbi.nlm.nih.gov/24108713/) and
+  [Candemir et al. on segmentation](https://pubmed.ncbi.nlm.nih.gov/24239990/).
+  Follow the [provider readme](https://data.lhncbc.nlm.nih.gov/public/Tuberculosis-Chest-X-ray-Datasets/Shenzhen-Hospital-CXR-Set/NLM-ChinaCXRSet-ReadMe.docx).
+  Keep the data within the research group and direct new requests to NLM.
+  The [paper](https://qims.amegroups.org/article/view/5132/html) describes
+  pediatric AP exceptions. The [reader](../training/view2/outpatient.py)
+  takes only explicit ages 18–99 in years, discards the free text, applies
+  the declared grayscale palette and resizes the images. Use the adult
+  PA protocol as weak supervision in training only.
+
+We also screened the dimensions of the 138 [Montgomery County
+images](https://lhncbc.nlm.nih.gov/LHC-publications/pubs/TuberculosisChestXrayDatasets.html)
+from NLM and the Montgomery County Department of Health and Human
+Services TB Control Program, Maryland, USA. All exceeded Strata's hard
+pixel limit. We discarded these downloads and used none for development
+or evaluation.
+
+### Independent evaluation sources
+
+**Shanghai.** Mingqian Liu and Xueqian Xie (2021),
+[Chest Radiograph at Diverse Institutes (CRADI) dataset](https://doi.org/10.5281/zenodo.5493595),
+Zenodo, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Use the published ZIP and spreadsheet. Join by release key and interpret
+the two retained folder codes using the source table for the second
+academic hospital. The actual file counts differ from the
+[publication](https://doi.org/10.1038/s43856-021-00043-x).
+Treat PA as a protocol reference and the release as one source. Do not
+infer additional hospitals or use the disorder labels.
+
+**US and multi-site DICOM.** We used the National Cancer Institute
+[Imaging Data Commons](https://registry.opendata.aws/nci-imaging-data-commons/)
+(IDC), described by [Fedorov et al. (2023)](https://doi.org/10.1148/rg.230180).
+Follow the [IDC licensing guidance](https://github.com/ImagingDataCommons/IDC-Docs/blob/prod/data/licensing.md)
+and [TCIA usage policy](https://www.cancerimagingarchive.net/data-usage-policies-and-restrictions/).
+The [source manifest](../training/view2/releases.py) pins the IDC v26 data
+index and the ordered CR/DX instances. It checks the per-series license.
+We selected series, grouped patients, derived partial references from
+metadata, applied display transforms and resized to grayscale research
+inputs. We used no provider reports, clinical outcomes or COVID labels.
+
+- Tsai E, Simpson S, Lungren MP, Hershman M, Roshkovan L, Colak E,
+  Erickson BJ, Shih G, Stein A, Kalpathy-Cramer J, Shen J, Hafez MAF,
+  John S, Rajiah P, Pogatchnik BP, Mongan JT, Altinmakas E, Ranschaert E,
+  Kitamura FC, Topff L, Moy L, Kanne JP and Wu C (2021).
+  [Medical Imaging Data Resource Center (MIDRC) – RSNA International COVID
+  Radiology Database (RICORD) Release 1c – Chest x-ray, Covid+ (MIDRC-RICORD-1C)](https://www.cancerimagingarchive.net/collection/midrc-ricord-1c/).
+  The Cancer Imaging Archive. [10.7937/91ah-v663](https://doi.org/10.7937/91ah-v663).
+  [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+  The provider reports 998 exams from 361 adults at four sites. Many
+  exams have several images. This COVID-positive cohort cannot estimate
+  prevalence in a general population.
+- Desai S, Baghal A, Wongsurawat T, Al-Shukri S, Gates K, Farmer P,
+  Rutherford M, Blake GD, Nolan T, Powell T, Sexton K, Bennett W and
+  Prior F (2020). [Chest Imaging with Clinical and Genomic Correlates
+  Representing a Rural COVID-19 Positive Population](https://www.cancerimagingarchive.net/collection/covid-19-ar/).
+  The Cancer Imaging Archive. [10.7937/tcia.2020.py71-5978](https://doi.org/10.7937/tcia.2020.py71-5978).
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The collection
+  acknowledges NCATS UL1 TR003107 and NCI contract 75N91019D00024,
+  subcontract 20X023F.
+- Saltz J, Saltz M, Prasanna P, Moffitt R, Hajagos J, Bremer E,
+  Balsamo J and Kurc T (2021). [Stony Brook University COVID-19 Positive
+  Cases](https://www.cancerimagingarchive.net/collection/covid-19-ny-sbu/).
+  The Cancer Imaging Archive. [10.7937/TCIA.BBAG-2923](https://doi.org/10.7937/TCIA.BBAG-2923).
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 ## Decide what the data must test
 
 - **File compatibility.** Generate known pixel codes, padding, aspect ratios,
-  windows and invalid encodings. For a later private compatibility audit,
-  start with a small multi-site CR/DX sample such as RICORD-1C if the terms
-  permit it. Count accepted and rejected inputs before expanding codec support.
+  windows and invalid encodings. The v2 comparison used offline conversions
+  of RICORD-1C. A native compatibility audit must check the original files
+  and count accepted and rejected inputs before expanding codec support.
 - **Finding labels.** Distinguish image annotations from labels extracted
   from reports. One report may describe several views, prior exams or
   uncertain findings. For localization, investigate the VinDr boxes. For
@@ -106,7 +192,6 @@ Keep the source, creator, license and change notices together.
 
 | Collection and access | Contents | What to watch for |
 | --- | --- | --- |
-| [MIDRC-RICORD-1C](https://www.cancerimagingarchive.net/collection/midrc-ricord-1c/) · TCIA, CC BY-NC 4.0 | Four sites, 998 studies from 361 adults, CR/DX DICOM. | The cohort is COVID-positive. Useful for variation in files, unsuitable for estimating prevalence in a general population. Check [TCIA policies](https://www.cancerimagingarchive.net/data-usage-policies-and-restrictions/). |
 | [MIMIC-CXR 2.1](https://physionet.org/content/mimic-cxr/2.1.0/) · PhysioNet | 377,110 DICOM images, 227,835 studies and reports from one Boston center. | Keep repeated studies and views together. The [JPG release](https://physionet.org/content/mimic-cxr-jpg/2.1.0/) supplies automated study labels, with normalized, polarity-adjusted, histogram-equalized and compressed pixels. It shares the cohort and cannot validate native precision. |
 | [VinDr-CXR 1.0](https://physionet.org/content/vindr-cxr/1.0.0/) · PhysioNet | 18,000 DICOM images from two Vietnamese hospitals, 22 localized and six global labels. The 3,000-image test set uses five-reader consensus. | Filtering targeted lateral, pediatric and low-quality images. The authors' [processing code](https://github.com/vinbigdata-medical/vindr-cxr/blob/main/outlier-detection/transforms.py) handles JPEG 2000 and bit-depth discrepancies. Strata rejects that compression. |
 | [BRAX 1.1](https://physionet.org/content/brax/1.1.0/) · PhysioNet | 40,967 images in DICOM and PNG, 24,959 studies from one Brazilian hospital, 14 labels extracted from Portuguese reports. | A potential separate site. Check label definitions and uncertainty handling across languages. Keep both encodings of a study in one partition. |
@@ -122,6 +207,39 @@ restricts use to scientific research and prohibits reidentification and
 sharing of restricted data. The project also specifies code availability
 for publications. Access to a collection alone does not establish permission
 to redistribute examples, derivatives or model weights.
+
+### Fresh sources for projection studies
+
+A useful follow-up needs **both PA and AP within each hospital**. Review
+the view references, patient linkage and hospital codes before choosing
+splits. Treat derived collections as part of the same source. The
+following collections were reviewed for access and were not acquired.
+
+- [PadChest](https://bimcv.cipf.es/bimcv-projects/padchest/) includes
+  projection and acquisition fields. The provider requires a research
+  use agreement. [PadChest-GR](https://bimcv.cipf.es/bimcv-projects/padchest-gr/)
+  selects adult frontals and excludes suboptimal studies. It cannot
+  provide independent evidence after development on PadChest.
+- [BIMCV-COVID19](https://bimcv.cipf.es/bimcv-projects/bimcv-covid19/)
+  includes radiographs from multiple centers, with
+  [projection and acquisition information](https://github.com/BIMCV-CSUSP/BIMCV-COVID-19).
+  The provider requires a formal request. Check which hospitals and
+  patient groups overlap other BIMCV releases.
+- [FORA](https://huggingface.co/datasets/Forithmus/FORA) includes PA,
+  AP and lateral radiographs from Istanbul Medipol University hospitals.
+  It infers some views from descriptions and removes institution fields.
+  It requires an account and acceptance of its research terms. Treat it
+  as a single network unless valid grouping information becomes available.
+- [CASIA-CXR](https://www.casia-cxr.net/MRG.html) lists about 7,700 PA
+  and 3,300 AP images. The full release requires an institutional email,
+  a [formal request and signed agreement](https://www.casia-cxr.net/downloads.html).
+  Its JPEGs could test projection after research conversion. They cannot
+  establish transfer on native PNG files.
+- The broader [MIDRC Data Commons](https://www.midrc.org/understanding-midrc-data)
+  requires [registration](https://www.midrc.org/user-registration) and
+  a [data use agreement](https://data.midrc.org/dashboard/Public/documentation/DUA.html).
+  Verify that each proposed hospital and patient group is independent of
+  the RICORD release already evaluated, even if collection names differ.
 
 ## Quality-specific evidence
 

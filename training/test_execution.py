@@ -91,6 +91,20 @@ class Devices(unittest.TestCase):
                 self.fail("Started training with unsafe settings")
             self.assertIs(failure.exception.reason, reason)
 
+    def test_metal_dispatch_override_must_be_absent_even_if_zero(self) -> None:
+        for value in ("0", ""):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, PYTORCH_MPS_PREFER_METAL=value),
+                patch.object(
+                    torch.mps, "manual_seed", side_effect=AssertionError("initialized MPS")
+                ),
+                self.assertRaises(PipelineError) as failure,
+                execution.training(execution.MPS, self.config),
+            ):
+                self.fail("Accepted a dispatch override")
+            self.assertIs(failure.exception.reason, Reason.MPS_OPTIONS)
+
     def test_training_cannot_claim_fp32_with_autocast_or_other_defaults(self) -> None:
         with (
             torch.autocast("cpu", dtype=torch.bfloat16),
@@ -149,7 +163,6 @@ class Devices(unittest.TestCase):
                     os.environ,
                     PYTORCH_ENABLE_MPS_FALLBACK="0",
                     PYTORCH_MPS_FAST_MATH="0",
-                    PYTORCH_MPS_PREFER_METAL="0",
                 ),
                 self.assertRaises(PipelineError) as failure,
                 execution._mps_policy(),

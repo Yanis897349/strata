@@ -38,6 +38,10 @@ Python and changes that cross the model boundary.
 | Dependencies | Review `cargo tree --locked --workspace -e normal` and run `cargo deny --workspace --locked check advisories sources` with the [CI version](.github/workflows/ci.yml) of cargo-deny. |
 | Python, shared core or model contract | Run [`sh training/check.sh`](docs/models.md#check-the-pipeline) on generated inputs. Follow the [evaluation protocol](docs/models.md#bring-a-model-to-the-desktop) for an export change. Include the baseline, changed variable, hardware and limits of the comparison. |
 
+`cargo verify` tests the default probe and the opt-in
+[v2 comparison](docs/models.md#verify-a-frozen-v2-candidate) separately.
+To iterate on the latter, use `cargo test --locked -p strata-core --features view-comparison`.
+
 After a successful build, `cargo run --frozen` uses Cargo's local cache. This
 only restricts Cargo. Check the executable separately to verify offline behavior.
 
@@ -70,7 +74,9 @@ to tracked files, ignoring case. Inspect matches locally with
 `git -c core.ignoreCase=true ls-files --cached --ignored --exclude-from=.gitignore`.
 The check also looks for a [DICOM file header](https://dicom.nema.org/medical/dicom/current/output/chtml/part10/chapter_7.html)
 in the index and non-ignored working files. It cannot detect all sensitive data
-or check earlier commits. CI runs after upload.
+or check earlier commits. Keep run records and evaluation reports outside
+the repository. The [v2 study contract](training/view2/evaluation.json)
+contains only the reviewed digests. CI runs after upload.
 
 ## Documentation
 
@@ -79,7 +85,9 @@ Use this guide for procedures, [coding](docs/coding.md) for implementation
 and review decisions, the [viewer guide](docs/viewer.md) for controls
 and supported inputs, [architecture](docs/architecture.md) for design
 constraints, [model development](docs/models.md) for experiments,
-the [view](docs/view-v1.md) and [quality](docs/quality-v1.md) cards for measured evidence and
+the [view v1](docs/view-v1.md), [view v2](docs/view-v2.md) and
+[quality](docs/quality-v1.md) cards for measured evidence, the
+[v2 experiments](docs/view-v2-experiments.md) for training comparisons and
 [AGENTS.md](AGENTS.md) for agent-specific instructions.
 
 Edit the existing guide when a decision changes. Add a page for a distinct

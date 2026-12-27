@@ -114,6 +114,17 @@ def decode(pair: tuple[Case, bytes]) -> Example:
             pixels = preprocess.reduce_pixels(np.asarray(image))
         else:
             pixels = _convert(image)
+    return from_pixels(case, pixels, original, grouping_only=grouping_only)
+
+
+def from_pixels(
+    case: Case,
+    pixels: preprocess.Pixels,
+    original: bytes | None = None,
+    *,
+    grouping_only: bool = False,
+) -> Example:
+    """Preserve low-contrast cases for subject linkage and evaluation denominators."""
     try:
         preprocess.check_contrast(pixels)
     except PipelineError as error:

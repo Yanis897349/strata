@@ -6,7 +6,8 @@ import stat
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from hashlib import sha256
+from hashlib import file_digest, sha256
+from io import BufferedReader
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -56,16 +57,45 @@ def exclusive(root: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def read_file(path: Path, limit: int = MAX_RECORD_BYTES) -> bytes:
+@contextmanager
+def open_file(path: Path) -> Iterator[BufferedReader]:
+    """Open a regular file without following a final link."""
     if not path.is_file(follow_symlinks=False):
         raise PipelineError(Reason.INVALID_FILE)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+    with open(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise PipelineError(Reason.INVALID_FILE)
-        payload = stream.read(info.st_size + 1)
-    if len(payload) != info.st_size:
+        yield stream
+
+
+@contextmanager
+def verified_file(
+    path: Path, digest: str, *, size: int | None = None, mismatch: Reason = Reason.ARCHIVE_DIGEST
+) -> Iterator[BufferedReader]:
+    """Keep the authenticated descriptor open through the last read."""
+    with open_file(path) as stream:
+        info = os.fstat(stream.fileno())
+        if size is not None and info.st_size != size:
+            raise PipelineError(Reason.ARCHIVE_LENGTH)
+        if file_digest(stream, "sha256").hexdigest() != digest:
+            raise PipelineError(mismatch)
+        stream.seek(0)
+        yield stream
+        # A renamed replacement cannot redirect an open file. Also reject
+        # observed in-place changes before committing a streamed result.
+        final = os.fstat(stream.fileno())
+        if final.st_size != info.st_size or final.st_mtime_ns != info.st_mtime_ns:
+            raise PipelineError(mismatch)
+
+
+def read_file(path: Path, limit: int = MAX_RECORD_BYTES) -> bytes:
+    with open_file(path) as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if not 0 < size <= limit:
+            raise PipelineError(Reason.INVALID_FILE)
+        payload = stream.read(size + 1)
+    if len(payload) != size:
         raise PipelineError(Reason.FILE_LENGTH)
     return payload
 

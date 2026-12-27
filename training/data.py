@@ -145,17 +145,13 @@ def partition(samples: list[Sample]) -> list[Sample]:
     return samples
 
 
-def index(root: Path, task: Task) -> list[Sample]:
-    release = RELEASES[task]
-    path = root / release.name
-    release.archive().check(path)
-    with ZipFile(path) as archive:
-        rows = list(rotation(archive) if task == "rotation" else inspiration(archive))
-        if len(rows) != {"rotation": 648, "inspiration": 223}[task] or sum(
-            s.split == "excluded" for s in rows
-        ) != (25 if task == "rotation" else 0):
-            raise PipelineError(Reason.COHORT_SIZE)
-        return partition(rows)
+def index(archive: ZipFile, task: Task) -> list[Sample]:
+    rows = list(rotation(archive) if task == "rotation" else inspiration(archive))
+    if len(rows) != {"rotation": 648, "inspiration": 223}[task] or sum(
+        s.split == "excluded" for s in rows
+    ) != (25 if task == "rotation" else 0):
+        raise PipelineError(Reason.COHORT_SIZE)
+    return partition(rows)
 
 
 def masks(archive: ZipFile, sample: Sample) -> NDArray[np.bool_]:
@@ -184,10 +180,14 @@ def counts(rows: list[Sample]) -> Counts:
 
 
 def similar_pairs(
-    thumbs: NDArray[np.float32 | np.float64], *, allow_flat: bool = False
+    thumbs: NDArray[np.float32 | np.float64], *, allow_flat: bool = False, prefix: int | None = None
 ) -> Iterator[tuple[int, int]]:
-    """Enumerate the upper triangle in bounded blocks instead of an N by N allocation."""
-    if thumbs.ndim != 2 or not thumbs.size:
+    """Enumerate the upper triangle, optionally restricting the first index to new rows."""
+    if thumbs.ndim != 2 or not thumbs.size or thumbs.dtype not in (np.float32, np.float64):
+        raise PipelineError(Reason.INVALID_FINGERPRINT)
+    if prefix is None:
+        prefix = len(thumbs)
+    if type(prefix) is not int or not 0 < prefix <= len(thumbs):
         raise PipelineError(Reason.INVALID_FINGERPRINT)
     vectors = thumbs.astype(np.float64)
     vectors -= vectors.mean(1, keepdims=True)
@@ -198,9 +198,10 @@ def similar_pairs(
     # test denominator and can link to another image by subject or exact hash.
     vectors /= np.where(norm > 0, norm, 1)
     block = 2048
-    for i in range(0, len(vectors), block):
+    for i in range(0, prefix, block):
+        left = vectors[i : min(i + block, prefix)]
         for j in range(i, len(vectors), block):
-            hits = vectors[i : i + block] @ vectors[j : j + block].T > 0.99
+            hits = left @ vectors[j : j + block].T > 0.99
             for x, y in np.argwhere(np.triu(hits, 1) if i == j else hits):
                 yield i + int(x), j + int(y)
 
@@ -273,9 +274,8 @@ class Audit:
 
 def originals(root: Path) -> Iterator[tuple[Sample, bytes]]:
     for task, release in RELEASES.items():
-        cohort = index(root, task)
-        with ZipFile(root / release.name) as archive:
-            for sample in cohort:
+        with release.archive().open_zip(root) as archive:
+            for sample in index(archive, task):
                 yield sample, archive.read(sample.member)
 
 

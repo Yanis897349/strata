@@ -1,6 +1,7 @@
 """Check isolation and reporting on generated cohorts."""
 
 import unittest
+from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -18,7 +19,22 @@ import evaluate
 import metrics
 import network
 import probe
-from contract import Split
+from acquire import Archive
+from contract import Split, Task
+
+
+def pinned[T: Archive | data.Release](root: Path, release: T) -> T:
+    """Give a generated file its own expected length and digest."""
+    payload = (root / release.name).read_bytes()
+    return replace(release, size=len(payload), sha256=sha256(payload).hexdigest())
+
+
+def generated_releases(root: Path) -> dict[Task, data.Release]:
+    return {
+        task: pinned(root, release)
+        for task, release in data.RELEASES.items()
+        if (root / release.name).is_file()
+    }
 
 
 def sample(i: int | str, patient: str, split: Split) -> data.Sample:
@@ -53,6 +69,22 @@ class Cohorts(unittest.TestCase):
         x = np.arange(128, dtype=np.float64)
         pair = np.stack([x, 2 * x + 1])
         self.assertEqual(list(data.similar_pairs(pair)), [(0, 1)])
+
+    def test_external_audit_checks_new_and_cross_pairs_across_block_boundaries(self) -> None:
+        rng = np.random.default_rng(718)
+        data_set = rng.normal(size=(2053, 32))
+        data_set[[1, 2048, 2052]] = data_set[0]
+        data_set[2051] = data_set[2049]
+        pairs = list(data.similar_pairs(data_set))
+        self.assertIn((2049, 2051), pairs)
+        for n in (1, 2048, 2049, len(data_set)):
+            self.assertEqual(
+                list(data.similar_pairs(data_set, prefix=n)),
+                [pair for pair in pairs if pair[0] < n],
+            )
+        for n in (True, 0, -1, len(data_set) + 1):
+            with self.assertRaises(ValueError):
+                list(data.similar_pairs(data_set, prefix=n))
 
     def test_cross_dataset_and_excluded_matches_remove_all_related_development_rows(self) -> None:
         rows = [
@@ -123,6 +155,7 @@ class Reports(unittest.TestCase):
             net = Generated(network.Masks(), network.Landmarks(), 0.5).eval()
             thresholds = evaluate.Thresholds(spatial=0.5, border=0.5, model=0.2)
             with (
+                patch.dict(data.RELEASES, generated_releases(root)),
                 patch.object(metrics, "cutoff", side_effect=AssertionError("retuning")),
                 patch.object(net.rotation, "forward", return_value=torch.zeros(1, 3, 128)),
             ):

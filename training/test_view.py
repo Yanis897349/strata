@@ -24,6 +24,21 @@ from view.sources import Case, Label, Part
 
 
 class Learning(unittest.TestCase):
+    def test_validation_rejects_bad_batches_before_concatenation(self) -> None:
+        x = torch.ones(fitting.CONFIG.batch + 1, 1, cohort.SIDE, cohort.SIDE)
+        classifier = model.Classifier(64).eval()
+        n = fitting.CONFIG.batch
+        for first, last in (
+            (torch.ones(n, 3, dtype=torch.float16), torch.ones(1, 3)),
+            (torch.ones(n - 1, 3), torch.ones(2, 3)),
+        ):
+            with (
+                patch.object(classifier, "forward", side_effect=[first, last]),
+                self.assertRaises(PipelineError) as error,
+            ):
+                fitting.logits(classifier, x)
+            self.assertIs(error.exception.reason, Reason.INVALID_MODEL_OUTPUT)
+
     def test_invalid_training_rows_fail_before_broadcasting_or_masking(self) -> None:
         target = model.targets(torch.tensor([Label.PA, Label.LATERAL]))
         for logits, truth in (
@@ -233,9 +248,12 @@ class Decisions(unittest.TestCase):
 
     def test_bootstrap_resamples_groups_together_and_auc_counts_ties(self) -> None:
         labels = np.array([True, False, True, False])
-        interval = scoring.interval(labels, np.array([0, 0, 1, 1], np.int64), repeats=200)
+        interval = scoring.interval(labels, np.array([0, 0, 0, 1], np.int64), repeats=200)
         self.assertEqual(interval["groups"], 2)
-        self.assertEqual(interval["ci95"], [0.5, 0.5])
+        self.assertEqual(interval["ci95"], [0.0, 2 / 3])
+        # Both groups have exactly one hit per two images. Repeated draws
+        # cannot estimate uncertainty even though the individual labels vary.
+        self.assertIsNone(scoring.interval(labels, np.array([0, 0, 1, 1], np.int64))["ci95"])
         self.assertIsNone(
             scoring.interval(np.zeros_like(labels), np.arange(4, dtype=np.int64))["ci95"]
         )
@@ -259,6 +277,47 @@ class Decisions(unittest.TestCase):
 
 
 class Parity(unittest.TestCase):
+    def test_rejects_invalid_rows_before_stacking_can_promote_their_dtype(self) -> None:
+        example = raster.Example(
+            Case("generated", "sample", Label.AP, Part.TEST),
+            np.zeros((512, 512), np.uint8),
+            None,
+            usable=True,
+        )
+        screen = model.Screen(model.Classifier(64), [1.0] * 3)
+        engine = testing.Engine(probe.Pipe(BytesIO(), BytesIO()), contract.load(), screen)
+        record = testing.Record(engine)
+        scores = np.ones(3, np.float32)
+        with patch.object(testing, "compare", return_value=(scores, scores, 0.0)):
+            record.observe(example)
+        for bad in (
+            (scores.astype(np.float16), scores, 0.0),
+            (scores, scores.astype(np.float16), 0.0),
+            (scores, scores[None], 0.0),
+            (scores, scores, float("nan")),
+            None,
+        ):
+            with (
+                patch.object(testing, "compare", return_value=bad),
+                self.assertRaises(PipelineError),
+            ):
+                record.observe(example)
+        output = record.finish(np.array([False, True]))
+        self.assertEqual(
+            output.decisions.tolist(), [contract.Decision.UNCERTAIN, contract.Decision.PA]
+        )
+        self.assertTrue(np.isnan(output.probabilities[0]).all())
+
+    def test_image_frames_cannot_end_the_session_or_exceed_the_viewer_bound(self) -> None:
+        sent = BytesIO()
+        pipe = probe.Pipe(sent, BytesIO())
+        with patch.object(preprocess, "IMAGE_RULES", replace(preprocess.IMAGE_RULES, max_bytes=3)):
+            for blob in (b"", b"1234"):
+                with self.assertRaises(PipelineError):
+                    pipe.send(blob)
+            pipe.send(b"abc")
+        self.assertEqual(sent.getvalue(), b"\x03\0\0\0abc")
+
     def test_older_handshake_or_changed_decision_fails_even_when_scores_are_close(self) -> None:
         pin = contract.load()
         header = CONTRACT.export.source_sha256 + preprocess.IMAGE_RULES.source_sha256

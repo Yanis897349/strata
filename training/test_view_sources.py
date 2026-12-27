@@ -20,6 +20,7 @@ import acquire
 import data
 import probe
 from errors import PipelineError, Reason
+from test_cohorts import generated_releases, pinned
 from view import cohort, raster, sources
 from view.sources import Case, Label, Part
 
@@ -40,6 +41,17 @@ def nih(root: Path, *, overlap: bool) -> None:
 
 
 class Labels(unittest.TestCase):
+    def test_taix_excludes_mismatched_partitions_before_reading_the_image(self) -> None:
+        arrow = importlib.import_module("pyarrow")
+        parquet = importlib.import_module("pyarrow.parquet")
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "generated.parquet"
+            for split in ("train", None):
+                parquet.write_table(arrow.table({"Split": [split]}), path)
+                with path.open("rb") as stream, self.assertRaises(PipelineError) as error:
+                    next(sources.taix(stream, split="test"))
+                self.assertIs(error.exception.reason, Reason.INVALID_PARTITIONS)
+
     def test_source_fields_cannot_cross_enum_or_boolean_domains(self) -> None:
         row = Case("generated", "a", Label.PA, Part.TRAIN)
         for invalid in (
@@ -88,7 +100,10 @@ class Labels(unittest.TestCase):
             for source in data.RELEASES.values():
                 with ZipFile(root / source.name, "w"):
                     pass
-            with patch.object(data, "originals", return_value=rows):
+            with (
+                patch.dict(data.RELEASES, generated_releases(root)),
+                patch.object(data, "originals", return_value=rows),
+            ):
                 audit = data.audit(root)
                 self.assertEqual(audit.cohorts["rotation"], [])
                 self.assertEqual(audit.profile_exclusions, 2)
@@ -115,6 +130,7 @@ class Labels(unittest.TestCase):
                 arrow.table(
                     {
                         "PatientID": ["one", "one"],
+                        "Split": ["test", "test"],
                         "Image": [{"bytes": b"a"}, {"bytes": b"b"}],
                         "Unused": ["private-marker"] * 2,
                     }
@@ -149,7 +165,10 @@ class Labels(unittest.TestCase):
                 0,
             )
             with (
-                patch.object(sources, "TOMSK", (series,)),
+                patch.object(sources, "TOMSK", (pinned(root, series),)),
+                patch.object(sources, "TAIX_TEST", pinned(root, sources.TAIX_TEST)),
+                patch.object(sources, "ANATOMY", pinned(root, sources.ANATOMY)),
+                patch.dict(data.RELEASES, generated_releases(root)),
                 patch.object(data, "audit", return_value=audit),
             ):
                 items = list(sources.external(root))
@@ -177,7 +196,9 @@ class Labels(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             nih(root, overlap=False)
-            cases = list(sources.nih(root, testing=False))
+            with patch.object(sources, "NIH", pinned(root, sources.NIH)):
+                cases = list(sources.nih(root, testing=False))
+                self.assertEqual(cases[2:], list(sources.nih(root, testing=True)))
             self.assertEqual([row.age_band for row, _ in cases[2:]], ["under_18", "adult"])
             self.assertEqual(sources.age_band("372"), "unknown")
             self.assertEqual(
@@ -189,9 +210,11 @@ class Labels(unittest.TestCase):
                     (Part.TEST, Label.PA),
                 ],
             )
-            self.assertEqual(cases[2:], list(sources.nih(root, testing=True)))
             nih(root, overlap=True)
-            with self.assertRaises(PipelineError) as failure:
+            with (
+                patch.object(sources, "NIH", pinned(root, sources.NIH)),
+                self.assertRaises(PipelineError) as failure,
+            ):
                 list(sources.nih(root, testing=True))
             self.assertIs(failure.exception.reason, Reason.TEST_SUBJECT_OVERLAP)
 
@@ -206,7 +229,13 @@ class Labels(unittest.TestCase):
                     member = tarfile.TarInfo(f"folder/CXR{key}.png")
                     member.size = 1
                     archive.addfile(member, BytesIO(b"x"))
-            cases = [c for c, _ in sources.indiana(root, testing=False)]
+            with patch.multiple(
+                sources,
+                OPENI=pinned(root, sources.OPENI),
+                FRONTAL=pinned(root, sources.FRONTAL),
+                LATERAL=pinned(root, sources.LATERAL),
+            ):
+                cases = [c for c, _ in sources.indiana(root, testing=False)]
             self.assertEqual(
                 [c.label for c in cases], [Label.FRONTAL, Label.LATERAL, Label.LATERAL]
             )

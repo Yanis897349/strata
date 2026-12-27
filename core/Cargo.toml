@@ -8,6 +8,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Only the private comparison example can request the research contract.
+view-comparison = []
+
 [[example]]
 name = "check_quality"
 test = true

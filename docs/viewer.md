@@ -73,7 +73,9 @@ does not run a model.
 
 The [view estimate](view-v1.md) can be wrong. It cannot establish age,
 posture, orientation or suitability. A portable AP, pediatric image or even
-a non-radiograph could still reach the confirmation step. Mirroring left
+a non-radiograph could still reach the confirmation step. The
+[external comparison](view-v2.md#external-results) found large differences
+in false PA offers across AP sources. Mirroring left
 and right preserved the PA result on nearly all admitted PAs in the
 [calibration experiment](view-v1.md#development-results).
 

@@ -3,9 +3,11 @@
 import os
 import re
 import stat
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
-from hashlib import file_digest
 from http.client import IncompleteRead
+from io import BufferedReader
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import IO
@@ -13,10 +15,24 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zipfile import ZipFile, ZipInfo
 
+import artifact
 from contract import json_object
 from errors import PipelineError, Reason
 
 HEADERS = {"User-Agent": "StrataResearch/1.0"}
+
+
+def download(url: str, limit: int) -> bytes:
+    """Read one bounded object during an explicit fetch."""
+    if type(limit) is not int or limit < 1:
+        raise PipelineError(Reason.FILE_LENGTH)
+    with urlopen(Request(url, headers=HEADERS), timeout=120) as response:
+        blob = response.read(limit + 1)
+    if not blob:
+        raise PipelineError(Reason.FILE_LENGTH)
+    if len(blob) > limit:
+        raise PipelineError(Reason.EXCESS_DOWNLOAD)
+    return bytes(blob)
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,26 +42,31 @@ class Archive:
     size: int
     sha256: str
 
-    def check(self, path: Path) -> None:
-        if not path.is_file(follow_symlinks=False) or path.stat().st_size != self.size:
-            raise PipelineError(Reason.ARCHIVE_LENGTH)
-        with path.open("rb") as stream:
-            if file_digest(stream, "sha256").hexdigest() != self.sha256:
-                raise PipelineError(Reason.ARCHIVE_DIGEST)
+    def open(self, root: Path) -> AbstractContextManager[BufferedReader]:
+        return artifact.verified_file(root / self.name, self.sha256, size=self.size)
+
+    @contextmanager
+    def open_zip(self, root: Path) -> Iterator[ZipFile]:
+        with self.open(root) as stream, ZipFile(stream) as archive:
+            yield archive
+
+    def _check_partial(self, path: Path) -> None:
+        with artifact.verified_file(path, self.sha256, size=self.size):
+            pass
 
     def fetch(self, root: Path) -> None:
         path = root / self.name
         if path.exists(follow_symlinks=False):
-            self.check(path)
-        else:
-            self._fetch(path)
+            with self.open(root):
+                return
+        self._fetch(path)
 
     def _fetch(self, path: Path) -> None:
         with NamedTemporaryFile(dir=path.parent, suffix=".zip.part", delete_on_close=False) as tmp:
             self._write(tmp.file)
             tmp.close()
             part = Path(tmp.name)
-            self.check(part)
+            self._check_partial(part)
             path.hardlink_to(part)
 
     def _write(self, stream: IO[bytes]) -> None:
@@ -88,7 +109,7 @@ class Resumable(Archive):
                         raise PipelineError(Reason.ARCHIVE_LENGTH)
                     self._copy(response, stream)
         try:
-            self.check(part)
+            self._check_partial(part)
         except PipelineError as error:
             # A complete file with the wrong digest can never be resumed. Preserve
             # short transfers and never remove a replacement file or a published copy.
@@ -105,11 +126,7 @@ class Series(Archive):
     """Build a byte-reproducible ZIP from a versioned Zenodo collection of loose PNGs."""
 
     def manifest(self) -> dict[str, int]:
-        limit = 2 << 20
-        with urlopen(Request(self.url, headers=HEADERS), timeout=120) as response:
-            record = response.read(limit + 1)
-        if len(record) > limit:
-            raise PipelineError(Reason.EXCESS_DOWNLOAD)
+        record = download(self.url, 2 << 20)
         metadata = json_object(record, Reason.INVALID_COHORT)
         files = metadata.get("files")
         if not isinstance(files, list) or not 0 < len(files) <= 100:
@@ -133,17 +150,16 @@ class Series(Archive):
         return sizes
 
     def member(self, name: str, size: int) -> bytes:
-        request = Request(f"{self.url}/files/{name}/content", headers=HEADERS)
+        url = f"{self.url}/files/{name}/content"
         # A dropped connection late in a hundred-file series should not require
         # starting again. Respect server responses, including rate limits.
         retries = 2
         while True:
             try:
-                with urlopen(request, timeout=120) as response:
-                    blob = response.read(size + 1)
+                blob = download(url, size)
                 if len(blob) != size:
                     raise PipelineError(Reason.FILE_LENGTH)
-                return bytes(blob)
+                return blob
             except HTTPError:
                 raise
             except ConnectionError, TimeoutError, IncompleteRead, URLError:

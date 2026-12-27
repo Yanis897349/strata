@@ -61,6 +61,24 @@ __pycache__/
 *.[zZ][iI][pP].part
 *.[tT][gG][zZ]
 *.[tT][gG][zZ].part
+*.[pP][aA][rR][qQ][uU][eE][tT].part
 frontal.csv
 lateral.csv
+CHARDI_label.xlsx
+idc-index-*.whl
+
+# Private training records and evaluation reports.
+rotation.json
+inspiration.json
+frozen.json
+evaluation.json
+# Only the comparison contract belongs in source control.
+!/training/view2/evaluation.json
+view-cohort/
+view-64.json
+view-128.json
+view-frozen.json
+view-evaluation.json
+view2-*.json
+external-audit.json
 *.[oO][nN][nN][xX].data

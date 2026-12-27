@@ -56,6 +56,10 @@ fn forced_study_and_weights_are_rejected_without_logging_paths() {
     let repo = repository();
     let root = repo.path();
     git(root, &["config", "core.ignoreCase", "false"]);
+    let study = "training/view2/evaluation.json";
+    fs::create_dir_all(root.join("training/view2")).expect("contract directory");
+    fs::write(root.join(study), "{}").expect("public study contract");
+    git(root, &["add", study]);
     let files = [
         "synthetic.DcM",
         "synthetic.dicom.gz",
@@ -63,6 +67,19 @@ fn forced_study_and_weights_are_rejected_without_logging_paths() {
         "synthetic.ONNX",
         "synthetic.TgZ",
         "synthetic.tgz.part",
+        "synthetic.Parquet.part",
+        "CHARDI_label.xlsx",
+        "idc-index-26.whl",
+        "rotation.json",
+        "inspiration.json",
+        "frozen.json",
+        "evaluation.json",
+        "view-64.json",
+        "view-128.json",
+        "view-frozen.json",
+        "view-evaluation.json",
+        "view2-consistent.json",
+        "external-audit.json",
         "frontal.csv",
         "lateral.csv",
     ];

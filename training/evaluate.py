@@ -48,11 +48,8 @@ class Report(TypedDict):
     by_sex: NotRequired[dict[str, metrics.Estimate]]
 
 
-def baselines(
-    root: Path, task: Task, train: list[data.Sample], images: preprocess.Pixels
-) -> Controls:
-    with ZipFile(root / data.RELEASES[task].name) as archive:
-        inputs = np.stack([preprocess.decode(archive.read(s.member), s.split) for s in train])
+def baselines(archive: ZipFile, train: list[data.Sample], images: preprocess.Pixels) -> Controls:
+    inputs = np.stack([preprocess.decode(archive.read(s.member), s.split) for s in train])
     labels = np.array([s.positive for s in train])
     return {
         "spatial": metrics.ridge(inputs, labels, images, border=False),
@@ -138,7 +135,7 @@ def report(
     labels = np.array([s.positive for s in selected])
     clusters = np.array([s.cluster for s in selected])
     images, results, reference, errors, anatomy = [], [], [], [], []
-    with ZipFile(root / data.RELEASES[task].name) as archive:
+    with data.RELEASES[task].archive().open_zip(root) as archive:
         for sample in selected:
             blob = archive.read(sample.member)
             pixels = preprocess.decode(blob, split)
@@ -152,25 +149,27 @@ def report(
                 output, error = probe.compare(test.pipe, blob, image, output)
                 errors.append(error)
             results.append(output)
-    prediction = measurements.interpret(np.stack(results))[task]
-    controls = baselines(root, task, train, np.stack(images))
-    if test:
-        thresholds = test.thresholds
-    else:
-        model_cutoff = CONTRACT.rotation_cutoff
-        if task == "inspiration":
-            valid = prediction.eligible
-            model_cutoff = metrics.cutoff(labels[valid], prediction.scores[valid])
-            if not 0 < model_cutoff < 1:
-                raise PipelineError(Reason.NO_THRESHOLD)
-            prediction = prediction._replace(cutoff=model_cutoff)
-        thresholds = Thresholds(
-            spatial=metrics.cutoff(labels, controls["spatial"]),
-            border=metrics.cutoff(labels, controls["border"]),
-            model=model_cutoff,
-        )
+        prediction = measurements.interpret(np.stack(results))[task]
+        controls = baselines(archive, train, np.stack(images))
+        if test:
+            thresholds = test.thresholds
+        else:
+            model_cutoff = CONTRACT.rotation_cutoff
+            if task == "inspiration":
+                valid = prediction.eligible
+                model_cutoff = metrics.cutoff(labels[valid], prediction.scores[valid])
+                if not 0 < model_cutoff < 1:
+                    raise PipelineError(Reason.NO_THRESHOLD)
+                prediction = prediction._replace(cutoff=model_cutoff)
+            thresholds = Thresholds(
+                spatial=metrics.cutoff(labels, controls["spatial"]),
+                border=metrics.cutoff(labels, controls["border"]),
+                model=model_cutoff,
+            )
+        decisions = prediction.decisions()
+        if test:
+            readers = reader_agreement(archive, task, selected, labels, decisions)
     repeats = REPEATS if test else 0
-    decisions = prediction.decisions()
     spatial = (controls["spatial"] >= thresholds["spatial"]).astype(np.int8)
     border = (controls["border"] >= thresholds["border"]).astype(np.int8)
     # A decode, graph or parity failure aborts the run before publication.
@@ -188,8 +187,7 @@ def report(
             labels, reference_prediction.scores, reference_prediction.decisions(), clusters
         )
         summary["max_abs_error"] = max(errors)
-        with ZipFile(root / data.RELEASES[task].name) as archive:
-            summary["readers"] = reader_agreement(archive, task, selected, labels, decisions)
+        summary["readers"] = readers
         summary["by_sex"] = {}
         sex = np.array([sex_group(s.sex) for s in selected])
         for group in sorted(set(sex.tolist())):

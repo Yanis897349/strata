@@ -10,7 +10,8 @@ or disease. An uncertain result carries no quality measurement.
 **Main limitation.** The desktop model retained 98.90% of labeled PAs.
 It offered confirmation on 0.29% of NIH APs but **4.53% of bedside APs
 from Aachen**, missing the 2% target there. See the [held-out results](#held-out-results)
-before interpreting the aggregate rates.
+before interpreting the aggregate rates. A subsequent [external comparison](view-v2.md#external-results)
+also found false PA offers on AP images from all five new AP sources.
 
 ## Why these decisions
 
@@ -325,13 +326,17 @@ Python 3.14.7 environment. The split files, audit, both training records
 and checkpoints, calibration record and ONNX export matched byte for byte.
 Only the first run proceeded to held-out evaluation.
 
-A third offline run with the stricter image readers reproduced all four
-split files byte for byte. The 128 × 128 fit resumed from its first saved
-epoch after an interruption. Both 30-epoch histories, both checkpoints,
-the calibration results and the ONNX bytes matched the original run.
-Source hashes and the records containing them changed. The
-[verifier](models.md#verify-a-view-run) accepted all three runs for
-generated checks and refused to authorize another held-out evaluation.
+We repeated the experiment offline three more times. The first used
+stricter image readers and resumed the interrupted 128 × 128 fit from
+its first saved epoch. We ran the other two CPU reproductions before
+and after adopting [verified archive readers](models.md#data-handling).
+Each reproduced all four split files, both 30-epoch histories, both
+checkpoints, calibration and the ONNX bytes. Source hashes and the records
+containing them changed. For the final two runs the
+[verifier](models.md#verify-a-view-run) also checked that the recorded
+device and precision matched the original CPU FP32 setup. It accepted
+the reproductions for generated checks and blocked another held-out
+evaluation.
 
 The 608,530-byte export has one FP32 input and three FP32 scores. The
 [local runtime](../core/src/quality/runtime.rs) checks the compiled digest

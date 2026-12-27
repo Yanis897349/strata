@@ -1,6 +1,7 @@
 """Exercise a complete release with generated examples and no installed weights."""
 
 import json
+import platform
 import shutil
 import unittest
 from collections.abc import Iterator
@@ -22,6 +23,8 @@ from errors import PipelineError, Reason
 from test_execution import training_device
 from view import cohort, contract, fitting, model, publish, raster, testing
 from view.sources import Case, Label, Part
+from view2 import external
+from view2 import publish as view2_publish
 
 
 def examples(
@@ -82,9 +85,9 @@ class Pipeline(unittest.TestCase):
             for root in (continuous, resumed):
                 root.mkdir()
                 cohort.prepare(root)
-            fitting.train(continuous, 64, device=device)
+            fitting.BASELINE.train(continuous, 64, device=device)
             with self.assertRaises(KeyboardInterrupt):
-                fitting.train(resumed, 64, device=device, report=interrupt)
+                fitting.BASELINE.train(resumed, 64, device=device, report=interrupt)
             pending = resumed / "view-64.resume.pt"
             self.assertTrue(pending.is_file())
             self.assertFalse((resumed / "view-64.pt").exists())
@@ -103,7 +106,7 @@ class Pipeline(unittest.TestCase):
                         ),
                     ):
                         with self.assertRaises(PipelineError) as failure:
-                            fitting.train(resumed, side, device=device)
+                            fitting.BASELINE.train(resumed, side, device=device)
                         self.assertIs(failure.exception.reason, reason)
 
             record = json.loads(state["record"])
@@ -116,7 +119,7 @@ class Pipeline(unittest.TestCase):
             reject(Reason.INVALID_RESUME, best={} if state["best"] is None else None)
             pending.write_bytes(original)
             self.assertFalse((resumed / "view-128.pt").exists())
-            fitting.train(resumed, 64, device=device)
+            fitting.BASELINE.train(resumed, 64, device=device)
             self.assertFalse(pending.exists())
             for name in ("view-64.json", "view-64.pt"):
                 self.assertEqual(
@@ -132,20 +135,30 @@ class Pipeline(unittest.TestCase):
             for p in root.rglob("*.py")
             if not p.name.startswith("test_")
         }
-        self.assertEqual(needed, {p for p in publish.SOURCES if p.endswith(".py")})
-        self.assertEqual(len(set(publish.SOURCES)), len(publish.SOURCES))
+        self.assertEqual(
+            {p for p in needed if not p.startswith("view2/")},
+            {p for p in publish.SOURCES if p.endswith(".py")},
+        )
+        all_files = (*view2_publish.SOURCES, *external.SOURCES)
+        self.assertEqual(needed, {p for p in all_files if p.endswith(".py")})
+        self.assertEqual(len(set(all_files)), len(all_files))
         with TemporaryDirectory() as folder, patch.object(raster, "examples", side_effect=examples):
             run = Path(folder)
-            cohort.prepare(run)
-            with np.load(run / cohort.CACHE / "TEST.npz", allow_pickle=False) as data:
-                self.assertEqual(data.files, ["groups"])
-                self.assertEqual(len(data["groups"]), 11)
             with self.assertRaises(PipelineError) as failure:
                 cohort.development(run, Part.TEST)
             self.assertIs(failure.exception.reason, Reason.NON_DEVELOPMENT_DATA)
+            audit = cohort.prepare(run)
+            with np.load(run / cohort.CACHE / "TEST.npz", allow_pickle=False) as data:
+                self.assertEqual(data.files, ["groups"])
+                self.assertEqual(len(data["groups"]), 11)
             with self.assertRaises(FileExistsError):
                 cohort.prepare(run)
-            (run / cohort.CACHE / "SELECT.npz").write_bytes(b"changed")
+            with cohort.checked_split(run, Part.SELECT, audit) as stream:
+                replacement = run / "replacement"
+                replacement.write_bytes(b"changed")
+                replacement.replace(run / cohort.CACHE / "SELECT.npz")
+                with np.load(stream, allow_pickle=False) as split:
+                    self.assertEqual(split.files, ["fields", "labels"])
             with self.assertRaises(PipelineError) as failure:
                 cohort.development(run, Part.SELECT)
             self.assertIs(failure.exception.reason, Reason.INVALID_COHORT)
@@ -173,9 +186,11 @@ class Pipeline(unittest.TestCase):
                     with self.assertRaises(PipelineError) as error:
                         testing.evaluate(
                             root,
-                            probe.Pipe(BytesIO(), BytesIO()),
-                            contract.load(),
-                            model.Screen(model.Classifier(64), [1.0] * 3),
+                            testing.Engine(
+                                probe.Pipe(BytesIO(), BytesIO()),
+                                contract.load(),
+                                model.Screen(model.Classifier(64), [1.0] * 3),
+                            ),
                             {},
                         )
                     self.assertIs(error.exception.reason, Reason.INVALID_GROUPS)
@@ -196,7 +211,7 @@ class FrozenRelease(unittest.TestCase):
         with patch.object(raster, "examples", side_effect=examples):
             cohort.prepare(cls.original)
         for side in contract.SIDES:
-            fitting.train(cls.original, side, device=training_device())
+            fitting.BASELINE.train(cls.original, side, device=training_device())
         with patch("execution.select", side_effect=AssertionError("GPU selection at freeze")):
             cls.summary = publish.freeze(cls.original)
         record = json.loads((cls.original / "view-frozen.json").read_bytes())
@@ -229,14 +244,14 @@ class FrozenRelease(unittest.TestCase):
         self.assertEqual(screen.classifier.side, side)
         self.assertTrue(all(t.device.type == "cpu" for t in screen.state_dict().values()))
         with self.assertRaises(PipelineError) as failure:
-            fitting.train(self.root, 64, device=training_device())
+            fitting.BASELINE.train(self.root, 64, device=training_device())
         self.assertIs(failure.exception.reason, Reason.CHECKPOINT_EXISTS)
         with self.assertRaises(FileExistsError):
             publish.freeze(self.root)
 
     def test_ties_require_the_first_epoch_and_prefer_the_smaller_model(self) -> None:
         audit = cohort.audit_bytes(self.root)
-        runs = {s: json.loads(blob) for s, blob in publish.records(self.root).items()}
+        runs = {s: json.loads(blob) for s, blob in fitting.BASELINE.read(self.root).items()}
         for record in runs.values():
             record.update(history=[[0.5, 0.3], [0.2, 0.3]], selected_epoch=1)
 
@@ -252,7 +267,7 @@ class FrozenRelease(unittest.TestCase):
 
     def test_selection_requires_matching_execution_records(self) -> None:
         audit = cohort.audit_bytes(self.root)
-        training = publish.records(self.root)
+        training = fitting.BASELINE.read(self.root)
         run = json.loads(training[128])
         run["execution"]["hardware"] += " changed"
         training[128] = json.dumps(run).encode()
@@ -285,6 +300,40 @@ class FrozenRelease(unittest.TestCase):
         ):
             testing.run(self.root, "evaluate")
         self.assertIs(failure.exception.reason, Reason.ARCHIVED_EVALUATION)
+
+    def test_pre_accelerator_proof_accepts_only_matching_host_cpu_evidence(self) -> None:
+        frozen = json.loads(self.frozen.read_bytes())
+        audit = json.loads(cohort.audit_bytes(self.root))
+        del audit["settings"]["code"]
+        validation = frozen["validation"].copy()
+        del validation["audit_sha256"]
+        runs = {side: json.loads(raw) for side, raw in fitting.BASELINE.read(self.root).items()}
+        legacy = []
+        for run in runs.values():
+            old = run.copy()
+            for key in ("execution", "revision", "code", "audit"):
+                del old[key]
+            legacy.append(old)
+        original = {
+            "sha256": frozen["sha256"],
+            "audit": audit,
+            "training": legacy,
+            "validation": validation,
+        }
+        pin = replace(self.pin, reproduction_sha256=artifact.digest(original))
+        cpu = {"device": "cpu", "hardware": platform.machine(), "precision": "float32"}
+        for change in ({}, {"device": "mps:0"}, {"hardware": "other"}, {"precision": "float16"}):
+            with self.subTest(change=change):
+                for side, run in runs.items():
+                    data = artifact.json_bytes(run | {"execution": cpu | change})
+                    (self.root / f"view-{side}.json").write_bytes(data)
+                    frozen["training"][str(side)] = sha256(data).hexdigest()
+                self.frozen.write_bytes(artifact.json_bytes(frozen))
+                if change:
+                    with self.assertRaises(PipelineError):
+                        publish.reviewed(self.root, pin)
+                else:
+                    publish.reviewed(self.root, pin)
 
     def test_only_exact_archive_bytes_allow_historical_sources(self) -> None:
         records = ("view-frozen.json", "view-64.json", "view-128.json", "view-cohort/audit.json")
