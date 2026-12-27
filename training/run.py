@@ -14,10 +14,21 @@ if TYPE_CHECKING:
 
     import fit
     from contract import DeviceChoice, Task
+    from view2 import Arm
 
 
 Operation = Literal[
-    "fetch", "audit", "fit", "freeze", "verify", "stress", "evaluate", "bench", "install", "view"
+    "fetch",
+    "audit",
+    "fit",
+    "freeze",
+    "verify",
+    "stress",
+    "evaluate",
+    "bench",
+    "install",
+    "view",
+    "view2",
 ]
 
 
@@ -27,8 +38,22 @@ class Arguments(argparse.Namespace):
     hint: str
     task: Task  # Only populated for the fit subcommand.
     device: DeviceChoice
-    stage: Literal["fetch", "audit", "fit", "freeze", "verify", "evaluate", "bench", "install"]
+    stage: Literal[
+        "fetch",
+        "audit",
+        "fit",
+        "freeze",
+        "verify",
+        "evaluate",
+        "bench",
+        "fetch-external",
+        "audit-external",
+        "verify-report",
+        "install",
+    ]
     side: int
+    candidate: Arm
+    baseline: Path
 
 
 def execute(args: Arguments) -> object:
@@ -48,7 +73,7 @@ def training_device(args: Arguments) -> torch.device:
 
 
 def command(root: Path, args: Arguments) -> object:
-    if args.command == "view":
+    if args.command in ("view", "view2"):
         return view_command(root, args)
     if args.command == "install":
         from artifact import install
@@ -106,40 +131,76 @@ def progress(update: fit.CheckpointProgress) -> None:
 def view_command(root: Path, args: Arguments) -> object:
     from view import contract
 
+    research = args.command == "view2"
     if args.stage == "install":
+        if research:
+            raise PipelineError(Reason.INVALID_CONTRACT)
         from artifact import install
 
         pin = contract.load()
         install(root / pin.export.filename, Path.home() / ".strata/models", pin.export)
         return "Installed the pinned view v1 model."
-    if args.stage == "fetch":
-        import data
-        from view import sources
+    if args.stage == "verify-report":
+        from view2 import study
 
-        for archive in sources.ARCHIVES:
-            archive.fetch(root)
-            print(f"Verified {archive.name}.", flush=True)
-        for dataset in data.RELEASES.values():
-            dataset.archive().fetch(root)
-        return "Verified view sources and PA transfer archives."
-    if args.stage == "audit":
+        return study.verify_report(root)
+    if args.stage in ("fetch-external", "audit-external"):
+        from view2 import external
+
+        return external.fetch(root) if args.stage == "fetch-external" else external.audit(root)
+    if args.stage in ("fetch", "audit"):
+        import data
         from view import cohort
 
-        report = cohort.prepare(root, progress=lambda n: print(f"Audited {n} images.", flush=True))
+        inputs = cohort.BASE
+        if research:
+            from view2 import development
+
+            inputs = development.INPUTS
+        if args.stage == "fetch":
+            for archive in inputs.archives:
+                archive.fetch(root)
+                print(f"Verified {archive.name}.", flush=True)
+            for dataset in data.RELEASES.values():
+                dataset.archive().fetch(root)
+            return "Verified the view sources and PA transfer archives."
+        report = cohort.prepare(
+            root, inputs=inputs, progress=lambda n: print(f"Audited {n} images.", flush=True)
+        )
         return {"counts": report["counts"], "removed": report["removed"]}
     if args.stage == "fit":
+        if research:
+            from view2 import fitting as candidates
+
+            return candidates.train(
+                root, args.candidate, device=training_device(args), report=progress
+            )
         from view import fitting
 
-        return fitting.train(root, args.side, device=training_device(args), report=progress)
+        return fitting.BASELINE.train(
+            root, args.side, device=training_device(args), report=progress
+        )
     if args.stage == "freeze":
+        if research:
+            from view2 import publish as candidate
+
+            return candidate.freeze(root)
         from view import publish
 
         return publish.freeze(root)
+
+    def compared(n: int) -> None:
+        print(f"Compared {n} images.", flush=True)
+
+    if research:
+        from view2 import testing as research_test
+
+        if args.stage == "evaluate":
+            return research_test.evaluate(root, args.baseline, progress=compared)
+        return research_test.generated(root, benchmark=args.stage == "bench")
     from view import testing
 
-    return testing.run(
-        root, args.stage, progress=lambda n: print(f"Compared {n} images.", flush=True)
-    )
+    return testing.run(root, args.stage, progress=compared)
 
 
 class Parser(argparse.ArgumentParser):
@@ -152,6 +213,7 @@ class Parser(argparse.ArgumentParser):
 def arguments() -> Arguments:
     from contract import TASKS, DeviceChoice
     from view.contract import SIDES
+    from view2 import ARMS
 
     parser = Parser(prog="training/run.py", description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="private experiment directory")
@@ -216,22 +278,33 @@ def arguments() -> Arguments:
         "install the reviewed export for this user",
         "Check the pinned export and any existing installation.",
     )
-    view = add(
-        "view",
-        "develop or install the chest projection screen",
-        "Check the private view run, pinned sources, environment and parity probe.",
-    )
-    stages = view.add_subparsers(dest="stage", required=True)
-    stages.add_parser("fetch", help="download the pinned public research files")
-    stages.add_parser("audit", help="build disjoint private partitions")
-    view_fit = stages.add_parser("fit", help="train or resume one resolution")
-    view_fit.add_argument("side", type=int, choices=SIDES)
-    device_option(view_fit)
-    stages.add_parser("freeze", help="select, calibrate and export once")
-    stages.add_parser("verify", help="check parity and generated stress patterns")
-    stages.add_parser("evaluate", help="compare each held-out image once")
-    stages.add_parser("bench", help="time the PyTorch reference on a generated image")
-    stages.add_parser("install", help="install the reviewed view graph locally")
+    for version in ("view", "view2"):
+        research = version == "view2"
+        view = add(
+            version,
+            "develop and evaluate the multi-institution view model"
+            if research
+            else "develop or install the chest projection screen",
+            "Check the private view run, pinned sources, environment and parity probe.",
+        )
+        stages = view.add_subparsers(dest="stage", required=True)
+        stages.add_parser("fetch", help="download the pinned public research files")
+        stages.add_parser("audit", help="build disjoint private partitions")
+        view_fit = stages.add_parser("fit", help="train or resume one candidate")
+        device_option(view_fit)
+        stages.add_parser("freeze", help="select, calibrate and export once")
+        stages.add_parser("verify", help="check parity and generated stress patterns")
+        stages.add_parser("bench", help="time the PyTorch reference on a generated image")
+        test = stages.add_parser("evaluate", help="run one authorized held-out comparison")
+        if research:
+            view_fit.add_argument("candidate", choices=ARMS)
+            test.add_argument("--baseline", type=Path, required=True, help="reviewed view v1 run")
+            stages.add_parser("fetch-external", help="obtain the independent test releases")
+            stages.add_parser("audit-external", help="check the external cohort before inference")
+            stages.add_parser("verify-report", help="authenticate the sealed comparison offline")
+        else:
+            view_fit.add_argument("side", type=int, choices=SIDES)
+            stages.add_parser("install", help="install the reviewed view graph locally")
     return parser.parse_args(namespace=Arguments())
 
 

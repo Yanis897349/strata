@@ -27,6 +27,13 @@ EDGE = cohort.SIDE // 6
 CORNERS = (slice(None, EDGE), slice(-EDGE, None))
 
 
+def clear_corners_(fields: Tensor) -> None:
+    """Remove the same four regions in development probes and inference masks."""
+    for row in CORNERS:
+        for col in CORNERS:
+            fields[:, :, row, col] = 0
+
+
 @cache
 def _targets(device: torch.device) -> Tensor:
     return torch.tensor([_REFERENCES[label] for label in Label], dtype=torch.float32, device=device)
@@ -152,7 +159,7 @@ def checked_temperatures(value: object) -> list[float]:
 class Screen(nn.Module):
     temperatures: Tensor
 
-    def __init__(self, classifier: Classifier, temperatures: list[float]) -> None:
+    def __init__(self, classifier: nn.Module, temperatures: list[float]) -> None:
         super().__init__()
         self.classifier = classifier
         t = torch.tensor(checked_temperatures(temperatures), dtype=torch.float32, device="cpu")

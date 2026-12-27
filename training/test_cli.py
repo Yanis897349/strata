@@ -16,14 +16,16 @@ import probe
 import run
 from contract import Split, Task
 from errors import PipelineError, Reason
+from test_cohorts import generated_releases
 
 
 class CommandLine(unittest.TestCase):
-    def test_both_fits_require_a_gpu_by_default_and_forward_an_explicit_cpu(self) -> None:
+    def test_fits_require_a_gpu_by_default_and_forward_an_explicit_cpu(self) -> None:
         with TemporaryDirectory() as folder, patch("os.umask"):
             for command, function in (
                 (["fit", "rotation"], "fit.fit"),
-                (["view", "fit", "128"], "view.fitting.train"),
+                (["view", "fit", "128"], "view.fitting.Series.train"),
+                (["view2", "fit", "consistent"], "view2.fitting.train"),
             ):
                 argv = ["run.py", "--root", folder, *command]
                 with (
@@ -50,6 +52,7 @@ class CommandLine(unittest.TestCase):
         for command in (
             ["freeze", "--device", "cpu"],
             ["view", "verify", "--device", "mps"],
+            ["view2", "verify", "--device", "mps"],
             ["fit", "inspiration", "--device", "private-marker"],
         ):
             with (
@@ -61,8 +64,33 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(exit_code.exception.code, 2)
             self.assertNotIn("private-marker", errors.getvalue())
 
+    def test_research_candidate_cannot_be_installed_even_with_a_stray_contract(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "view-v2.json").write_text("{}")
+            with (
+                patch("sys.argv", ["run.py", "--root", folder, "view2", "install"]),
+                patch("sys.stderr", new_callable=StringIO),
+                self.assertRaises(SystemExit) as exit_code,
+            ):
+                run.arguments()
+            self.assertEqual(exit_code.exception.code, 2)
+
+    def test_closed_comparison_stops_before_reading_a_run_or_loading_weights(self) -> None:
+        with TemporaryDirectory() as folder:
+            args = ["run.py", "--root", folder, "view2", "evaluate", "--baseline", folder]
+            with (
+                patch("sys.argv", args),
+                patch("os.umask"),
+                patch("sys.stderr", new_callable=StringIO) as errors,
+                patch("artifact.read_file", side_effect=AssertionError("read a run")),
+            ):
+                self.assertEqual(run.main(), 1)
+                self.assertIn(Reason.ARCHIVED_EVALUATION.value, errors.getvalue())
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
     def test_audit_reports_cross_collection_counts_without_record_details(self) -> None:
-        def index(_: Path, task: Task) -> list[data.Sample]:
+        def index(_: ZipFile, task: Task) -> list[data.Sample]:
             split: Split = "train" if task == "rotation" else "test"
             return [
                 data.Sample(task, "private-marker", "private-marker", split, positive=False, sex="")
@@ -75,6 +103,7 @@ class CommandLine(unittest.TestCase):
                 with ZipFile(Path(folder) / dataset.name, "w") as archive:
                     archive.writestr("private-marker", image.getvalue())
             with (
+                patch.dict(data.RELEASES, generated_releases(Path(folder))),
                 patch.object(data, "index", side_effect=index),
                 patch("sys.argv", ["run.py", "--root", folder, "audit"]),
                 patch("sys.stdout", new_callable=StringIO) as output,

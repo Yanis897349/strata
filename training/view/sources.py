@@ -7,12 +7,26 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import IntEnum, auto
 from hashlib import sha256
+from io import BufferedReader
 from pathlib import Path, PurePosixPath
-from zipfile import ZipFile
+from typing import Literal
 
 import data
+import preprocess
 from acquire import Archive, Resumable, Series
 from errors import PipelineError, Reason
+from view.contract import Decision
+
+TAIX_RELEASE = (
+    "https://huggingface.co/datasets/TLAIM/TAIX-Ray/resolve/"
+    "7f43720e2c7ab6400608880c0cb8b950ac0e5afb/data"
+)
+TAIX_TEST = Archive(
+    "aachen.parquet",
+    f"{TAIX_RELEASE}/test-00000-of-00012.parquet",
+    961586248,
+    "7516475a646cd32b55a1297b073f7ace0a35e9ffc91c23d0d8f6b496f54dc912",
+)
 
 TOMSK = (
     Series(
@@ -41,66 +55,59 @@ TOMSK = (
     ),
 )
 
-ARCHIVES = (
-    Resumable(
-        "nih.zip",
-        "https://api.kaggle.com/v1/datasets/download/nih-chest-xrays/data?datasetVersionNumber=3",
-        45096150231,
-        "5e9ee832f1c790373df187c6f754f64fed619e489b0b4938262b14d01314383e",
-    ),
-    Resumable(
-        "openi.tgz",
-        "https://openi.nlm.nih.gov/imgs/collections/NLMCXR_png.tgz",
-        1360814128,
-        "baf3abfe19ba5d58efe69002aed1e71aa2e6d5efb3238db9adcac210ad44bdf2",
-    ),
-    Archive(
-        "frontal.csv",
-        "https://data.lhncbc.nlm.nih.gov/public/chest-xray/frontal_final.csv",
-        69713,
-        "1c28b124fe344f500bc53c9b6e01de035de589f7dce745cdd28897b9c8b30c62",
-    ),
-    Archive(
-        "lateral.csv",
-        "https://data.lhncbc.nlm.nih.gov/public/chest-xray/lateral_final.csv",
-        66541,
-        "8b8a686280fda5a545ce776a697023d539deacb532db56c779e6c4171e1c9659",
-    ),
-    Archive(
-        "frac.zip",
-        "https://ndownloader.figshare.com/files/65518038",
-        338436460,
-        "b67ec2d290a022b3dcf47f78e9a37f7edcc80592c0571f439355bf00bd9f0e23",
-    ),
-    Archive(
-        "graz.zip",
-        "https://ndownloader.figshare.com/files/34268828",
-        4046496654,
-        "3fe5565a84f780119b28bd6294e73c6fedb1d9ad952f41975847eda25458a7c8",
-    ),
-    Archive(
-        "anatomy.zip",
-        "https://data.mendeley.com/public-files/datasets/dpzwsncw97/files/"
-        "b628800a-ee3e-440b-894f-efeb3a26ab48/file_downloaded",
-        241965795,
-        "637600817a0f7f5aa410ac0cc378d4ec6e26b370d3af1be447eb6c9bc8fa82c7",
-    ),
-    Archive(
-        "aachen.parquet",
-        "https://huggingface.co/datasets/TLAIM/TAIX-Ray/resolve/"
-        "7f43720e2c7ab6400608880c0cb8b950ac0e5afb/data/test-00000-of-00012.parquet",
-        961586248,
-        "7516475a646cd32b55a1297b073f7ace0a35e9ffc91c23d0d8f6b496f54dc912",
-    ),
-    *TOMSK,
+NIH = Resumable(
+    "nih.zip",
+    "https://api.kaggle.com/v1/datasets/download/nih-chest-xrays/data?datasetVersionNumber=3",
+    45096150231,
+    "5e9ee832f1c790373df187c6f754f64fed619e489b0b4938262b14d01314383e",
 )
+OPENI = Resumable(
+    "openi.tgz",
+    "https://openi.nlm.nih.gov/imgs/collections/NLMCXR_png.tgz",
+    1360814128,
+    "baf3abfe19ba5d58efe69002aed1e71aa2e6d5efb3238db9adcac210ad44bdf2",
+)
+FRONTAL = Archive(
+    "frontal.csv",
+    "https://data.lhncbc.nlm.nih.gov/public/chest-xray/frontal_final.csv",
+    69713,
+    "1c28b124fe344f500bc53c9b6e01de035de589f7dce745cdd28897b9c8b30c62",
+)
+LATERAL = Archive(
+    "lateral.csv",
+    "https://data.lhncbc.nlm.nih.gov/public/chest-xray/lateral_final.csv",
+    66541,
+    "8b8a686280fda5a545ce776a697023d539deacb532db56c779e6c4171e1c9659",
+)
+FRAC = Archive(
+    "frac.zip",
+    "https://ndownloader.figshare.com/files/65518038",
+    338436460,
+    "b67ec2d290a022b3dcf47f78e9a37f7edcc80592c0571f439355bf00bd9f0e23",
+)
+GRAZ = Archive(
+    "graz.zip",
+    "https://ndownloader.figshare.com/files/34268828",
+    4046496654,
+    "3fe5565a84f780119b28bd6294e73c6fedb1d9ad952f41975847eda25458a7c8",
+)
+ANATOMY = Archive(
+    "anatomy.zip",
+    "https://data.mendeley.com/public-files/datasets/dpzwsncw97/files/"
+    "b628800a-ee3e-440b-894f-efeb3a26ab48/file_downloaded",
+    241965795,
+    "637600817a0f7f5aa410ac0cc378d4ec6e26b370d3af1be447eb6c9bc8fa82c7",
+)
+
+ARCHIVES = (NIH, OPENI, FRONTAL, LATERAL, FRAC, GRAZ, ANATOMY, TAIX_TEST, *TOMSK)
 
 
 class Label(IntEnum):
-    PA = 0
-    AP = auto()
-    LATERAL = auto()
-    OTHER = auto()
+    # Exact matches compare these four references with the terminal decision.
+    PA = Decision.PA.value
+    AP = Decision.AP.value
+    LATERAL = Decision.LATERAL.value
+    OTHER = Decision.OTHER.value
     FRONTAL = auto()  # No PA/AP reference.
     CHEST = auto()  # No projection reference.
 
@@ -167,7 +174,7 @@ def _manifest(text: str) -> set[str]:
 
 
 def nih(root: Path, *, testing: bool) -> Files:
-    with ZipFile(root / "nih.zip") as z:
+    with NIH.open_zip(root) as z:
         train = _manifest(z.read("train_val_list.txt").decode())
         test = _manifest(z.read("test_list.txt").decode())
         images = [k for k in z.namelist() if k.endswith(".png")]
@@ -230,17 +237,18 @@ def linked_studies(keys: set[str]) -> dict[str, str]:
 
 
 def indiana(root: Path, *, testing: bool) -> Files:
-    frontal = _manifest((root / "frontal.csv").read_text())
-    lateral = _manifest((root / "lateral.csv").read_text())
+    with FRONTAL.open(root) as front, LATERAL.open(root) as side:
+        frontal = _manifest(front.read().decode("utf-8"))
+        lateral = _manifest(side.read().decode("utf-8"))
     # Include unannotated archive members and list-only entries as bridges.
     # Reading the manifest before extracting images keeps memory bounded.
     images: dict[str, tarfile.TarInfo] = {}
-    with tarfile.open(root / "openi.tgz", mode="r:gz") as tar:
+    with OPENI.open(root) as stream, tarfile.open(fileobj=stream, mode="r:gz") as tar:
         for entry in tar:
             if not entry.isfile() or not entry.name.endswith(".png"):
                 continue
             key = PurePosixPath(entry.name).stem.removeprefix("CXR")
-            if key in images or not 0 < entry.size <= 64 << 20:
+            if key in images or not 0 < entry.size <= preprocess.IMAGE_RULES.max_bytes:
                 raise PipelineError(Reason.INVALID_SUBJECT_OR_IMAGE)
             images[key] = entry
         groups = linked_studies(frontal | lateral | {k for k in images if "_IM-" in k})
@@ -257,18 +265,18 @@ def indiana(root: Path, *, testing: bool) -> Files:
             if testing and part != Part.TEST:
                 continue
             label = Label.FRONTAL if key in frontal else Label.LATERAL
-            stream = tar.extractfile(entry)
-            if stream is None:
+            member = tar.extractfile(entry)
+            if member is None:
                 raise PipelineError(Reason.INVALID_FILE)
-            with stream:
-                yield Case("indiana", subject, label, part), stream.read()
+            with member:
+                yield Case("indiana", subject, label, part), member.read()
 
 
 def negatives(root: Path) -> Files:
     # No patient IDs. Use this source for training only, leaving the supplied
     # fracture task's validation/test lists out. Skip ambiguous image names
     # and incomplete streams. The raster audit handles trailing duplicates.
-    with ZipFile(root / "frac.zip") as z:
+    with FRAC.open_zip(root) as z:
         (manifest,) = (k for k in z.namelist() if k.endswith("/dataset.csv"))
         ids = {row["image_id"] for row in data.records(z, manifest)}
         for split in ("valid", "test"):
@@ -285,7 +293,7 @@ def negatives(root: Path) -> Files:
         if ids:
             raise PipelineError(Reason.INVALID_COHORT)
     # One image per wrist patient in a disjoint source for selection/calibration.
-    with ZipFile(root / "graz.zip") as z:
+    with GRAZ.open_zip(root) as z:
         seen = set()
         for name in sorted(z.namelist()):
             if not name.endswith(".png"):
@@ -302,7 +310,7 @@ def quality_transfer(root: Path) -> Files:
     # Quality development images are transfer tests here. The same audit
     # removes all links to the quality test subjects before we select them.
     for task, samples in data.audit(root).cohorts.items():
-        with ZipFile(root / data.RELEASES[task].name) as z:
+        with data.RELEASES[task].archive().open_zip(root) as z:
             for sample in samples:
                 if sample.split in ("train", "validation"):
                     yield (
@@ -311,8 +319,28 @@ def quality_transfer(root: Path) -> Files:
                     )
 
 
+def taix(stream: BufferedReader, *, split: Literal["train", "test"]) -> Iterator[tuple[str, bytes]]:
+    """Read only the patient group, split and image. Check the provider partition on both sides."""
+    parquet = importlib.import_module("pyarrow.parquet")
+    with parquet.ParquetFile(stream) as table:
+        for batch in table.iter_batches(batch_size=32, columns=["PatientID", "Image", "Split"]):
+            for row in batch.to_pylist():
+                if row.get("Split") != split:
+                    raise PipelineError(Reason.INVALID_PARTITIONS)
+                key, image = row.get("PatientID"), row.get("Image")
+                blob = image.get("bytes") if isinstance(image, dict) else None
+                if (
+                    not isinstance(key, str)
+                    or not key.strip()
+                    or not isinstance(blob, bytes)
+                    or not blob
+                ):
+                    raise PipelineError(Reason.INVALID_COHORT)
+                yield key, blob
+
+
 def external(root: Path) -> Files:
-    with ZipFile(root / "anatomy.zip") as z:
+    with ANATOMY.open_zip(root) as z:
         for name in z.namelist():
             if not name.lower().endswith(".jpg"):
                 continue
@@ -321,17 +349,11 @@ def external(root: Path) -> Files:
                 raise PipelineError(Reason.INVALID_COHORT)
             label = Label.CHEST if region == "chest" else Label.OTHER
             yield Case("anatomy", name, label, Part.TEST), z.read(name)
-    # Read only the two required columns. No provider code, reports or models.
-    parquet = importlib.import_module("pyarrow.parquet")
-    with parquet.ParquetFile(root / "aachen.parquet") as table:
-        for batch in table.iter_batches(batch_size=32, columns=["PatientID", "Image"]):
-            for row in batch.to_pylist():
-                key, image = row["PatientID"], row["Image"]["bytes"]
-                if not isinstance(key, str) or not key.strip() or not isinstance(image, bytes):
-                    raise PipelineError(Reason.INVALID_COHORT)
-                yield Case("aachen", key, Label.AP, Part.TEST), image
+    with TAIX_TEST.open(root) as stream:
+        for key, image in taix(stream, split="test"):
+            yield Case("aachen", key, Label.AP, Part.TEST), image
     for series in TOMSK:
-        with ZipFile(root / series.name) as z:
+        with series.open_zip(root) as z:
             for member in z.namelist():
                 pair, projection = PurePosixPath(member).stem.lower().rsplit("_", 1)
                 label = {"pa": Label.PA, "lat": Label.LATERAL}[projection]
@@ -341,8 +363,6 @@ def external(root: Path) -> Files:
 
 
 def read(root: Path, *, testing: bool) -> Files:
-    for archive in ARCHIVES:
-        archive.check(root / archive.name)
     yield from nih(root, testing=testing)
     yield from indiana(root, testing=testing)
     if not testing:

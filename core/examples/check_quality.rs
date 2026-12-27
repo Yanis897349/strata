@@ -14,6 +14,10 @@ use strata_core::{
 };
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
+const QUALITY: &[u8; 4] = b"SQA3";
+const VIEW: &[u8; 4] = b"SVW1";
+#[cfg(any(feature = "view-comparison", test))]
+const CANDIDATE: &[u8; 4] = b"SVW2";
 
 enum Engine {
     Quality(Network),
@@ -23,11 +27,21 @@ enum Engine {
 impl Engine {
     fn load(protocol: &[u8; 4]) -> Result<Self, &'static str> {
         match protocol {
-            b"SQA3" => Network::installed(&CANCEL).map(Self::Quality),
-            b"SVW1" => view::Network::installed(&CANCEL).map(Self::View),
+            QUALITY => Network::installed(&CANCEL).map(Self::Quality),
+            VIEW => view::Network::installed(&CANCEL).map(Self::View),
+            #[cfg(feature = "view-comparison")]
+            CANDIDATE => return Self::candidate(std::env::var_os(view::MODEL_VARIABLE)),
             _ => return Err("Unsupported protocol version"),
         }
         .map_err(|_| "Cannot load the pinned model")
+    }
+
+    #[cfg(feature = "view-comparison")]
+    fn candidate(path: Option<std::ffi::OsString>) -> Result<Self, &'static str> {
+        let path = path.ok_or("The comparison needs an explicit research model path")?;
+        view::Network::for_comparison(std::path::Path::new(&path), &CANCEL)
+            .map(Self::View)
+            .map_err(|_| "Cannot load the pinned research model")
     }
 
     fn response(&self, image: &imaging::Radiograph) -> Result<Vec<u8>, &'static str> {
@@ -68,6 +82,28 @@ impl Engine {
         }
         Ok(response)
     }
+}
+
+#[test]
+#[cfg(not(feature = "view-comparison"))]
+fn default_probe_rejects_the_research_protocol_before_loading_a_file() {
+    assert_eq!(
+        Engine::load(CANDIDATE).err(),
+        Some("Unsupported protocol version")
+    );
+}
+
+#[test]
+#[cfg(feature = "view-comparison")]
+fn comparison_needs_an_explicit_absolute_model_path() {
+    assert_eq!(
+        Engine::candidate(None).err(),
+        Some("The comparison needs an explicit research model path")
+    );
+    assert_eq!(
+        Engine::candidate(Some("candidate.onnx".into())).err(),
+        Some("Cannot load the pinned research model")
+    );
 }
 
 // A redirected file also passes a terminal check. Only accept pipes on the
@@ -112,8 +148,8 @@ fn compare() -> Result<(), &'static str> {
     let model = Engine::load(&version)?;
     let mut signature = quality::contract_digest().to_vec();
     signature.extend(imaging::rules_digest());
-    if matches!(model, Engine::View(_)) {
-        signature.extend(view::contract_digest());
+    if let Engine::View(net) = &model {
+        signature.extend(net.contract_digest());
     }
     output
         .write_all(&signature)
@@ -135,8 +171,12 @@ fn compare() -> Result<(), &'static str> {
         input
             .read_exact(&mut bytes)
             .map_err(|_| "Incomplete file")?;
-        let image = imaging::decode(&bytes, &CANCEL).map_err(|_| "Decode failed")?;
-        let response = model.response(&image)?;
+        let response = match imaging::decode(&bytes, &CANCEL) {
+            Ok(image) => model.response(&image)?,
+            // A rejected file stays in the view denominator without an inference.
+            Err(imaging::Error::TooLarge) if matches!(model, Engine::View(_)) => vec![2],
+            Err(_) => return Err("Decode failed"),
+        };
         output
             .write_all(&response)
             .and_then(|_| output.flush())
@@ -214,8 +254,13 @@ fn main() -> ExitCode {
     let command = std::env::args_os().nth(1);
     let result = match command.as_ref().and_then(|arg| arg.to_str()) {
         Some("compare") => compare(),
-        Some("bench") => benchmark(b"SQA3"),
-        Some("bench-view") => benchmark(b"SVW1"),
+        Some("bench") => benchmark(QUALITY),
+        Some("bench-view") => benchmark(VIEW),
+        #[cfg(feature = "view-comparison")]
+        Some("bench-view2") => benchmark(CANDIDATE),
+        #[cfg(feature = "view-comparison")]
+        _ => Err("Expected bench, bench-view, bench-view2 or compare"),
+        #[cfg(not(feature = "view-comparison"))]
         _ => Err("Expected bench, bench-view or compare"),
     };
     match result {

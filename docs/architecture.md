@@ -265,7 +265,14 @@ expected names and fixed shapes. It checks the actual result shape and
 values before returning a decision or measurement.
 Each ONNX graph is self-contained, with one CPU thread, no Python process,
 runtime download or model discovery. Training and the private evaluation
-probe are separate tools.
+probe are separate tools. The optional `view-comparison` feature adds a
+second compiled view contract for the [private probe](../core/examples/check_quality.rs).
+The research protocol requires an explicit absolute model path. It never
+searches the desktop model directory. Each loaded network supplies its
+own thresholds and contract digest. The client checks that digest before
+sending any pixels and checks the model version before counting results.
+The viewer has no protocol switch or fallback to the research candidate.
+Research DICOM conversions run only in the external evaluation pipeline.
 
 Display and analysis use the same [worker lifecycle](../src/viewer.rs)
 with independent cancellation tokens. Check for cancellation between rows

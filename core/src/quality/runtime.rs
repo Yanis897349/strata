@@ -64,7 +64,16 @@ impl<const N: usize> Graph<N> {
                 .join(".strata/models")
                 .join(&export.filename),
         };
-        let graph = Model::load(export.read(&path, cancel)?).map_err(|_| Error::Incompatible)?;
+        Self::from_path(export, &path, output, cancel)
+    }
+
+    pub(super) fn from_path(
+        export: &Export,
+        path: &Path,
+        output: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let graph = Model::load(export.read(path, cancel)?).map_err(|_| Error::Incompatible)?;
         check(cancel)?;
         let port = |ids: &[NodeId], name: &str, shape: &[usize]| {
             let [id] = ids else { return false };

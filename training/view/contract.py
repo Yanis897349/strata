@@ -3,11 +3,26 @@
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
+from typing import Literal, NamedTuple
 
 from contract import Export, checked_digest, fp32, read_spec
 from errors import PipelineError, Reason
 
 SPEC = Path(__file__).parents[1] / "view-v1.json"
+RESEARCH_SPEC = SPEC.parent / "view2" / "view-v2.json"
+type Version = Literal["v1", "v2"]
+
+
+class Profile(NamedTuple):
+    version: Version
+    protocol: bytes
+
+
+PROFILES = {
+    SPEC.with_suffix(".onnx").name: Profile("v1", b"SVW1"),
+    RESEARCH_SPEC.with_suffix(".onnx").name: Profile("v2", b"SVW2"),
+}
+MAX_MODEL_BYTES = 2 << 20
 SIDES = (64, 128)
 HEADS = ("chest", "frontal", "pa")
 OUTPUT_SHAPE = (1, len(HEADS))
@@ -21,14 +36,16 @@ class Decision(IntEnum):
     OTHER = 3
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Thresholds:
-    chest: float
-    other: float
-    frontal: float
-    lateral: float
+    """Only the PA cutoff varies during development. Pins must supply all six."""
+
+    chest: float = 0.95
+    other: float = 0.1
+    frontal: float = 0.9
+    lateral: float = 0.1
     pa: float
-    ap: float
+    ap: float = 0.2
 
     def __post_init__(self) -> None:
         for low, high in (
@@ -54,12 +71,20 @@ class ViewContract:
     published_records_sha256: str
     reproduction_sha256: str
 
+    @property
+    def profile(self) -> Profile:
+        try:
+            return PROFILES[self.export.filename]
+        except KeyError:
+            raise PipelineError(Reason.INVALID_CONTRACT) from None
 
-def load() -> ViewContract:
-    export, fields = read_spec(SPEC)
+
+def load(spec: Path = SPEC) -> ViewContract:
+    export, fields = read_spec(spec)
     raw = fields.pop("thresholds", None)
     if (
-        export.max_model_bytes != 2 << 20
+        export.filename not in PROFILES
+        or export.max_model_bytes != MAX_MODEL_BYTES
         or not isinstance(raw, dict)
         or raw.keys() != Thresholds.__annotations__.keys()
     ):

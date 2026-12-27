@@ -14,6 +14,7 @@ from view.sources import Label
 type Scores = NDArray[np.float32]
 type Labels = NDArray[np.int64]
 type Choices = NDArray[np.int8]
+BOOTSTRAP_DRAWS = 10_000
 
 
 def check_labels(labels: Labels) -> None:
@@ -116,7 +117,7 @@ def temperatures(logits: Tensor, labels: Tensor) -> list[float]:
     return chosen
 
 
-def calibrate(scores: Scores, labels: Labels) -> Thresholds:
+def pooled_rule(scores: Scores, labels: Labels) -> Thresholds | None:
     """Pick the least restrictive PA threshold within the development AP error budget."""
     check_labels(labels)
     check_probabilities(scores)
@@ -126,11 +127,18 @@ def calibrate(scores: Scores, labels: Labels) -> Thresholds:
     # Require the model to identify the chest and frontal projection first.
     # The AP decision is conservative too. Ambiguous frontals stay unclassified.
     for cutoff in (0.8, 0.85, 0.9, 0.925, 0.95, 0.975, 0.99, 0.995, 0.999):
-        rules = Thresholds(chest=0.95, other=0.1, frontal=0.9, lateral=0.1, pa=cutoff, ap=0.2)
+        rules = Thresholds(pa=cutoff)
         predicted = decisions(scores, rules)
         if np.sum((predicted == Decision.PA) & ap) * 100 <= ap.sum():
             return rules
-    raise PipelineError(Reason.NO_THRESHOLD)
+    return None
+
+
+def calibrate(scores: Scores, labels: Labels) -> Thresholds:
+    chosen = pooled_rule(scores, labels)
+    if chosen is None:
+        raise PipelineError(Reason.NO_THRESHOLD)
+    return chosen
 
 
 def counts(labels: Labels, chosen: Choices) -> dict[str, dict[str, int]]:
@@ -168,7 +176,7 @@ def calibration(labels: Labels, scores: Scores) -> dict[str, dict[str, float]]:
 
 
 def interval(
-    events: NDArray[np.bool_], clusters: Labels, repeats: int = 10000
+    events: NDArray[np.bool_], clusters: Labels, repeats: int = BOOTSTRAP_DRAWS
 ) -> dict[str, object]:
     """Resample whole groups. Aggregate first so memory scales with groups, not images."""
     if (
@@ -178,28 +186,44 @@ def interval(
         or clusters.shape != events.shape
         or clusters.dtype != np.int64
         or (clusters < 0).any()
-        or type(repeats) is not int
-        or repeats < 1
     ):
         raise PipelineError(Reason.INVALID_GROUPS)
     ids, inv = np.unique(clusters, return_inverse=True)
     hits = np.bincount(inv, weights=events)
     total = np.bincount(inv)
-    result: dict[str, object] = {
+    return {
         "images": len(events),
         "events": int(events.sum()),
         "groups": len(ids),
         "groups_with_events": int(np.count_nonzero(hits)),
         "rate": float(events.mean()),
-        "ci95": None,
+        "ci95": cluster_interval(hits, total, repeats),
     }
-    # Resampling an all-zero or all-one cohort cannot estimate its uncertainty.
-    if not events.any() or events.all() or len(ids) < 2:
-        return result
+
+
+def cluster_interval(
+    hits: NDArray[np.float64], total: Labels, repeats: int = BOOTSTRAP_DRAWS
+) -> list[float] | None:
+    """Draw the same whole groups for marginal and paired estimates."""
+    if (
+        hits.ndim != 1
+        or hits.shape != total.shape
+        or not len(total)
+        or total.dtype != np.int64
+        or hits.dtype != np.float64
+        or not (total > 0).all()
+        or not (np.abs(hits) <= total).all()
+        or type(repeats) is not int
+        or repeats < 1
+    ):
+        raise PipelineError(Reason.INVALID_GROUPS)
+    # This also catches mixed image-level outcomes with identical group rates.
+    if np.ptp(hits / total) == 0:
+        return None
     rng = np.random.default_rng(2401)
     draws = []
     for start in range(0, repeats, 128):
-        sample = rng.integers(len(ids), size=(min(128, repeats - start), len(ids)))
+        sample = rng.integers(len(total), size=(min(128, repeats - start), len(total)))
         draws.append(hits[sample].sum(1) / total[sample].sum(1))
-    result["ci95"] = np.quantile(np.concatenate(draws), [0.025, 0.975]).tolist()
-    return result
+    low, high = np.quantile(np.concatenate(draws), [0.025, 0.975])
+    return [float(low), float(high)]

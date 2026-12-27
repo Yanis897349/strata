@@ -1,6 +1,7 @@
 """One frozen comparison through the same PNG reader and RTen graph as the viewer."""
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -13,6 +14,7 @@ import torch
 from PIL import Image
 
 import artifact
+import metrics
 import preprocess
 import probe
 from contract import CONTRACT
@@ -21,15 +23,14 @@ from view import cohort, contract, controls, fitting, model, publish, raster, sc
 from view.contract import Decision, ViewContract
 from view.sources import Case, Label, Part
 
+type Answer = tuple[scoring.Scores, scoring.Scores, float]
 RESPONSE = Struct(f"<32s{len(contract.HEADS)}fb")
 
 
 def compare(
     pipe: probe.Pipe, pin: ViewContract, net: model.Screen, example: raster.Example
-) -> tuple[scoring.Scores, scoring.Scores, float] | None:
-    blob = example.png()
-    pipe.stdin.write(len(blob).to_bytes(4, "little") + blob)
-    pipe.stdin.flush()
+) -> Answer | None:
+    pipe.send(example.png())
     status = pipe.stdout.read(1)
     if not example.usable and status == b"\x00":
         return None
@@ -78,6 +79,78 @@ def generated(
     }
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class Engine:
+    pipe: probe.Pipe
+    pin: ViewContract
+    net: model.Screen
+
+    def generated(self) -> dict[str, object]:
+        return {
+            "sha256": self.pin.export.sha256,
+            "fixtures": generated(self.pipe, self.pin, self.net, stress=False),
+            "stress": generated(self.pipe, self.pin, self.net, stress=True),
+        }
+
+    def reject_oversize(self, blob: bytes) -> None:
+        self.pipe.send(blob)
+        if self.pipe.stdout.read(1) != b"\x02":
+            raise PipelineError(Reason.PREPROCESSING_MISMATCH)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Predictions:
+    """One row per attempt. Unavailable rows abstain and have no probabilities."""
+
+    stages: scoring.Choices
+    decisions: scoring.Choices
+    probabilities: scoring.Scores
+
+
+@dataclass(slots=True, repr=False)
+class Record:
+    """Collect verified pairs only for usable images, then restore their original positions."""
+
+    engine: Engine
+    expected: list[scoring.Scores] = field(default_factory=list, init=False)
+    actual: list[scoring.Scores] = field(default_factory=list, init=False)
+    worst: float = field(default=0.0, init=False)
+
+    def observe(self, example: raster.Example) -> None:
+        engine = self.engine
+        result = compare(engine.pipe, engine.pin, engine.net, example)
+        if (result is None) == example.usable:
+            raise PipelineError(Reason.PREPROCESSING_MISMATCH)
+        if result is None:
+            return
+        expected, actual, error = result
+        for scores in (expected, actual):
+            if scores.shape != contract.OUTPUT_SHAPE[1:] or scores.dtype != np.float32:
+                raise PipelineError(Reason.COMPARISON_SHAPE)
+        if not 0 <= error <= CONTRACT.verification.absolute_tolerance:
+            raise PipelineError(Reason.PARITY_MISMATCH)
+        self.expected.append(expected)
+        self.actual.append(actual)
+        self.worst = max(self.worst, error)
+
+    def finish(self, valid: metrics.Labels) -> Predictions:
+        if (
+            valid.ndim != 1
+            or valid.dtype != np.bool_
+            or not self.actual
+            or len(self.actual) != valid.sum()
+            or len(self.expected) != len(self.actual)
+        ):
+            raise PipelineError(Reason.INVALID_COHORT)
+        shape = len(valid), len(contract.HEADS)
+        stages = np.full(shape, -1, np.int8)
+        scores = np.stack(self.actual)
+        stages[valid] = scoring.levels(scores, self.engine.pin.thresholds)
+        probabilities = np.full(shape, np.nan, np.float32)
+        probabilities[valid] = scores
+        return Predictions(stages, scoring.terminal(stages), probabilities)
+
+
 def report(
     labels: scoring.Labels,
     groups: scoring.Labels,
@@ -106,9 +179,7 @@ def report(
 
 def evaluate(
     root: Path,
-    pipe: probe.Pipe,
-    pin: ViewContract,
-    net: model.Screen,
+    engine: Engine,
     control_cutoffs: dict[str, float],
     progress: Callable[[int], None] | None = None,
 ) -> dict[str, object]:
@@ -116,11 +187,9 @@ def evaluate(
     stream = sha256()
     cases: list[Case] = []
     native = []
-    expected = []
-    actual = []
+    record = Record(engine)
     grids = []
     usable = []
-    worst = 0.0
     for ex in raster.examples(root, testing=True):
         case = ex.case
         if case.part is not Part.TEST or ex.grouping_only or len(cases) >= len(groups):
@@ -128,49 +197,41 @@ def evaluate(
         stream.update(cohort.identity(ex))
         cases.append(case)
         native.append(ex.original is not None)
-        result = compare(pipe, pin, net, ex)
+        record.observe(ex)
         if progress is not None and len(cases) % 5000 == 0:
             progress(len(cases))
-        usable.append(result is not None)
-        if result is None:
-            continue
-        reference, scores, error = result
-        worst = max(worst, error)
-        expected.append(reference)
-        actual.append(scores)
-        if case.source == "nih":
+        usable.append(ex.usable)
+        if ex.usable and case.source == "nih":
             field = cohort.pool(
                 torch.from_numpy(np.divide(ex.pixels, 255, dtype=np.float32))[None, None]
             )
             grids.append(controls.grid(field)[0])
-    if stream.hexdigest() != test_digest or len(groups) != len(cases) or not actual or not grids:
+    if stream.hexdigest() != test_digest or len(groups) != len(cases) or not grids:
         raise PipelineError(Reason.INVALID_COHORT)
     truth = np.array([c.label for c in cases], np.int64)
     source = np.array([c.source for c in cases])
     valid = np.array(usable, bool)
-    probabilities = np.stack(actual)
-    stages = np.full((len(cases), len(contract.HEADS)), -1, np.int8)
-    stages[valid] = scoring.levels(probabilities, pin.thresholds)
-    overall = report(truth, groups, stages)
+    output = record.finish(valid)
+    overall = report(truth, groups, output.stages)
     overall.update(
-        max_abs_error=worst,
+        max_abs_error=record.worst,
         low_contrast=int((~valid).sum()),
-        pytorch_calibration=scoring.calibration(truth[valid], np.stack(expected)),
-        rust_calibration=scoring.calibration(truth[valid], probabilities),
+        pytorch_calibration=scoring.calibration(truth[valid], np.stack(record.expected)),
+        rust_calibration=scoring.calibration(truth[valid], output.probabilities[valid]),
         controls=controls.evaluate(
             root,
             np.stack(grids),
             truth[valid & (source == "nih")],
-            probabilities[source[valid] == "nih"],
+            output.probabilities[valid & (source == "nih")],
             control_cutoffs,
         ),
     )
     sites = {}
-    chosen = scoring.terminal(stages)
+    chosen = output.decisions
     native_mask = np.array(native, bool)
     for name in sorted(set(source.tolist())):
         subset = source == name
-        summary = report(truth[subset], groups[subset], stages[subset])
+        summary = report(truth[subset], groups[subset], output.stages[subset])
         for tag, mask in (("native", native_mask), ("proxy", ~native_mask)):
             selected = subset & mask
             if selected.any():
@@ -190,10 +251,14 @@ def evaluate(
 
 
 def bench(root: Path, pin: ViewContract) -> dict[str, float]:
-    pixels = probe.pattern(2788, 2446)
     record = publish.reviewed(root, pin)
+    return time_reference(pin, lambda: record.load(root))
+
+
+def time_reference(pin: ViewContract, load: Callable[[], model.Screen]) -> dict[str, float]:
+    pixels = probe.pattern(2788, 2446)
     start = perf_counter()
-    net = record.load(root)
+    net = load()
 
     def predict() -> None:
         image = preprocess.normalize(preprocess.reduce_pixels(pixels))
@@ -226,13 +291,10 @@ def run(
     record = publish.reviewed(root, pin, require_current=mode == "evaluate")
     net = record.load(root)
     with probe.connect(root, pin) as pipe:
-        result: dict[str, object] = {
-            "sha256": pin.export.sha256,
-            "fixtures": generated(pipe, pin, net, stress=False),
-            "stress": generated(pipe, pin, net, stress=True),
-        }
+        engine = Engine(pipe, pin, net)
+        result = engine.generated()
         if mode == "evaluate":
-            result.update(evaluate(root, pipe, pin, net, record.control_cutoffs, progress))
+            result.update(evaluate(root, engine, record.control_cutoffs, progress))
     if mode == "evaluate":
         artifact.publish(destination, artifact.json_bytes(result))
     return result

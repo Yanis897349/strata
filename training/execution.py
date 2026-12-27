@@ -86,14 +86,14 @@ class Config:
 
 @contextmanager
 def _mps_policy() -> Iterator[None]:
-    # These switches change dispatch or arithmetic and can be read before a fit.
-    for option in (
-        "PYTORCH_ENABLE_MPS_FALLBACK",
-        "PYTORCH_MPS_FAST_MATH",
-        "PYTORCH_MPS_PREFER_METAL",
+    # In the pinned macOS wheel even PREFER_METAL=0 changes the fit. Never
+    # clear a switch in-process because the backend may have read it already.
+    if (
+        "PYTORCH_MPS_PREFER_METAL" in os.environ
+        or os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK", "0") != "0"
+        or os.environ.get("PYTORCH_MPS_FAST_MATH", "0") != "0"
     ):
-        if os.environ.get(option, "0") != "0":
-            raise PipelineError(Reason.MPS_OPTIONS)
+        raise PipelineError(Reason.MPS_OPTIONS)
     # PyTorch normally warns just once per process. A prior fallback outside
     # this fit must not silence later dispatches to the CPU.
     fallback = r".*MPS.*fall back.*CPU"

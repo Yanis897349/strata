@@ -10,7 +10,6 @@ from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
-from zipfile import ZipFile
 
 import torch
 from torch import Tensor
@@ -59,7 +58,7 @@ def development(
 ) -> Tensors:
     if not rows:
         raise PipelineError(Reason.EMPTY_PARTITION)
-    with ZipFile(root / data.RELEASES[task].name) as archive:
+    with data.RELEASES[task].archive().open_zip(root) as archive:
         images, targets = [], []
         for sample in rows:
             if sample.task != task or sample.split not in ("train", "validation"):
@@ -182,6 +181,26 @@ def train(
     )
 
 
+@torch.no_grad()
+def predict_batches(model: torch.nn.Module, inputs: Tensor, batch: int) -> Tensor:
+    """Check each batch before concatenation can promote dtype or hide displaced rows."""
+    if model.training:
+        raise PipelineError(Reason.TRAINING_MODE)
+    outputs: list[Tensor] = []
+    for x in torch.split(inputs, batch):
+        y = model(x)
+        if (
+            not isinstance(y, Tensor)
+            or y.shape[:1] != x.shape[:1]
+            or y.dtype != torch.float32
+            or y.device != inputs.device
+            or (outputs and y.shape[1:] != outputs[0].shape[1:])
+        ):
+            raise PipelineError(Reason.INVALID_MODEL_OUTPUT)
+        outputs.append(y)
+    return torch.cat(outputs)
+
+
 def optimize(
     model: torch.nn.Module,
     training: Tensors,
@@ -237,7 +256,7 @@ def optimize(
         schedule.step()
         model.eval()
         with torch.no_grad():
-            pred = torch.cat([model(x) for x in torch.split(valid_x, config.batch)])
+            pred = predict_batches(model, valid_x, config.batch)
             value = metric(pred, valid_y).item()
         # Read the scalars together, then weight each batch by its actual size.
         total = sum(

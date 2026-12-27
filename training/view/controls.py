@@ -36,12 +36,12 @@ def grid(fields: torch.Tensor) -> Grids:
 
 
 def predictions(
-    root: Path, images: Grids, probabilities: scoring.Scores
+    root: Path, images: Grids, probabilities: scoring.Scores, *, audit: cohort.Audit | None = None
 ) -> dict[str, metrics.Scores]:
     scoring.check_probabilities(probabilities)
     if images.shape[:1] != probabilities.shape[:1]:
         raise PipelineError(Reason.INVALID_CONTROL)
-    x, y = cohort.development(root, Part.TRAIN)
+    x, y = cohort.development(root, Part.TRAIN, audit=audit)
     paired = (y == Label.PA) | (y == Label.AP)
     training = grid(x)[paired.numpy()]
     labels = (y[paired] == Label.PA).numpy()
@@ -55,14 +55,19 @@ def predictions(
 
 
 def calibrate(
-    root: Path, x: torch.Tensor, labels: scoring.Labels, probabilities: scoring.Scores
+    root: Path,
+    x: torch.Tensor,
+    labels: scoring.Labels,
+    probabilities: scoring.Scores,
+    *,
+    audit: cohort.Audit | None = None,
 ) -> dict[str, float]:
     scoring.check_labels(labels)
     scoring.check_probabilities(probabilities)
     if x.shape[:1] != labels.shape or probabilities.shape[:1] != labels.shape:
         raise PipelineError(Reason.INVALID_CONTROL)
     paired = (labels == Label.PA) | (labels == Label.AP)
-    scores = predictions(root, grid(x)[paired], probabilities[paired])
+    scores = predictions(root, grid(x)[paired], probabilities[paired], audit=audit)
     target = labels[paired] == Label.PA
     return checked_cutoffs(
         {name: metrics.cutoff(target, values) for name, values in scores.items()}

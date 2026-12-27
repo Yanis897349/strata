@@ -2,14 +2,15 @@
 
 import json
 import unittest
-from hashlib import sha256
-from io import BytesIO
+from hashlib import file_digest, sha256
+from io import BufferedReader, BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
 import acquire
+import artifact
 from errors import PipelineError, Reason
 
 
@@ -21,6 +22,50 @@ class Range(BytesIO):
 
 
 class Acquisition(unittest.TestCase):
+    def test_decoder_reads_the_file_that_passed_authentication(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            path, other = root / "a.zip", root / "b.zip"
+            for item, content in ((path, b"expected"), (other, b"replaced")):
+                with ZipFile(item, "w") as archive:
+                    archive.writestr("example", content)
+            original = path.read_bytes()
+            spec = acquire.Archive(
+                path.name, "https://example.org", len(original), sha256(original).hexdigest()
+            )
+
+            def swap(stream: BufferedReader, algorithm: str) -> object:
+                result = file_digest(stream, algorithm)
+                other.replace(path)
+                return result
+
+            with patch.object(artifact, "file_digest", side_effect=swap), spec.open_zip(root) as z:
+                self.assertEqual(z.read("example"), b"expected")
+            with self.assertRaises(PipelineError) as failure, spec.open_zip(root):
+                self.fail("decoded an unverified replacement")
+            self.assertIs(failure.exception.reason, Reason.ARCHIVE_DIGEST)
+
+    def test_reader_fails_if_an_archive_changes_in_place_or_is_a_link(self) -> None:
+        raw = b"generated"
+        release = acquire.Archive(
+            "sample", "https://example.org", len(raw), sha256(raw).hexdigest()
+        )
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / release.name
+            path.write_bytes(raw)
+            with self.assertRaises(PipelineError) as error, release.open(root) as stream:
+                self.assertEqual(stream.read(), raw)
+                path.write_bytes(b"short")
+            self.assertIs(error.exception.reason, Reason.ARCHIVE_DIGEST)
+            target = root / "other"
+            target.write_bytes(raw)
+            path.unlink()
+            path.symlink_to(target)
+            with self.assertRaises(PipelineError) as error, release.open(root):
+                self.fail("followed an archive link")
+            self.assertIs(error.exception.reason, Reason.INVALID_FILE)
+
     def test_verified_acquisition_cleans_up_mismatches_and_reuses_valid_file(self) -> None:
         payload = b"synthetic"
         release = acquire.Archive(

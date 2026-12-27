@@ -23,6 +23,7 @@ import probe
 import release
 from contract import CONTRACT, TASKS, Split, Task
 from errors import PipelineError, Reason
+from test_cohorts import generated_releases
 from test_execution import training_device
 
 
@@ -138,6 +139,7 @@ class Release(unittest.TestCase):
         with TemporaryDirectory() as folder, patch.object(fit, "CONFIG", cfg):
             root = Path(folder)
             cohorts = {task: generated_cohort(root, task) for task in TASKS}
+            self.enterContext(patch.dict(data.RELEASES, generated_releases(root)))
             record = root / "rotation.json"
             weights = root / "rotation.pt"
             with patch.object(data, "index", side_effect=lambda _, task: cohorts[task]):
@@ -202,6 +204,7 @@ class Release(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             cohorts = {task: generated_cohort(root, task) for task in TASKS}
+            self.enterContext(patch.dict(data.RELEASES, generated_releases(root)))
             with (
                 patch.object(data, "index", side_effect=lambda _, task: cohorts[task]),
                 patch.object(fit, "CONFIG", cfg),

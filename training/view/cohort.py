@@ -2,7 +2,10 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from hashlib import file_digest, sha256
+from io import BufferedReader
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TypedDict
@@ -17,6 +20,7 @@ import artifact
 import data
 import fit
 import preprocess
+from acquire import Archive
 from contract import checked_digest, json_object
 from errors import PipelineError, Reason
 from view import raster, sources
@@ -28,6 +32,7 @@ CACHE = "view-cohort"
 SOURCES = (
     *fit.SOURCES,
     "view/__init__.py",
+    "view/contract.py",
     "view/sources.py",
     "view/raster.py",
     "view/cohort.py",
@@ -58,18 +63,32 @@ def group(
 
 
 def checksum(path: Path) -> str:
-    if not path.is_file(follow_symlinks=False):
-        raise PipelineError(Reason.INVALID_FILE)
-    with path.open("rb") as f:
+    with artifact.open_file(path) as f:
         return file_digest(f, "sha256").hexdigest()
 
 
-def settings() -> dict[str, object]:
+@dataclass(frozen=True, slots=True)
+class Inputs:
+    """The exact releases, reader and code that define an audit and its cache."""
+
+    archives: tuple[Archive, ...]
+    code: tuple[str, ...]
+    examples: Callable[[Path, list[Case]], Iterator[raster.Example]]
+
+
+def baseline(root: Path, excluded: list[Case]) -> Iterator[raster.Example]:
+    return raster.examples(root, testing=False, excluded=excluded)
+
+
+BASE = Inputs(sources.ARCHIVES, SOURCES, baseline)
+
+
+def settings(inputs: Inputs) -> dict[str, object]:
     fit.check_versions(Path(__file__).with_name("requirements.txt"))
     return {
-        "code": fit.provenance(SOURCES),
+        "code": fit.provenance(inputs.code),
         "environment": fit.environment(),
-        "archives": {a.name: a.sha256 for a in sources.ARCHIVES},
+        "archives": {a.name: a.sha256 for a in inputs.archives},
         "quality_archives": fit.releases(),
     }
 
@@ -90,12 +109,17 @@ class Audit(TypedDict):
     files: dict[str, str]
 
 
-def prepare(root: Path, *, progress: Callable[[int], None] | None = None) -> Audit:
+def prepare(
+    root: Path,
+    *,
+    progress: Callable[[int], None] | None = None,
+    inputs: Inputs = BASE,
+) -> Audit:
     """Cache only development fields. Re-read test images after freezing."""
     destination = root / CACHE
     if destination.exists(follow_symlinks=False):
         raise FileExistsError
-    config = settings()
+    config = settings(inputs)
     torch.set_num_threads(1)
     rows: list[Case] = []
     hashes: list[bytes] = []
@@ -111,7 +135,7 @@ def prepare(root: Path, *, progress: Callable[[int], None] | None = None) -> Aud
         out = tmp / CACHE
         out.mkdir(mode=0o700)
         with (tmp / "fields").open("wb") as stream:
-            for example in raster.examples(root, testing=False, excluded=excluded):
+            for example in inputs.examples(root, excluded):
                 case = example.case
                 if case.part == Part.TEST:
                     test_digest.update(identity(example))
@@ -193,6 +217,8 @@ def prepare(root: Path, *, progress: Callable[[int], None] | None = None) -> Aud
             "test_digest": test_digest.hexdigest(),
             "files": digests,
         }
+        if config != settings(inputs):
+            raise PipelineError(Reason.SOURCES_CHANGED)
         artifact.publish(out / "audit.json", artifact.json_bytes(report))
         out.rename(destination)
     return report
@@ -205,10 +231,10 @@ def audit_bytes(root: Path) -> bytes:
     return artifact.read_file(cache / "audit.json")
 
 
-def checked_audit(blob: bytes, *, published: bool = False) -> Audit:
+def checked_audit(blob: bytes, *, published: bool = False, inputs: Inputs = BASE) -> Audit:
     record = json_object(blob, Reason.INVALID_COHORT)
     config = record.get("settings")
-    expected = settings()
+    expected = settings(inputs)
     if not isinstance(config, dict):
         raise PipelineError(Reason.INVALID_COHORT)
     if published:
@@ -236,13 +262,11 @@ def checked_audit(blob: bytes, *, published: bool = False) -> Audit:
     )
 
 
-def checked_split(root: Path, part: Part, audit: Audit) -> Path:
+def checked_split(root: Path, part: Part, audit: Audit) -> AbstractContextManager[BufferedReader]:
     if not isinstance(part, Part):
         raise PipelineError(Reason.INVALID_PARTITIONS)
     path = root / CACHE / f"{part.name}.npz"
-    if audit["files"][path.name] != checksum(path):
-        raise PipelineError(Reason.INVALID_COHORT)
-    return path
+    return artifact.verified_file(path, audit["files"][path.name], mismatch=Reason.INVALID_COHORT)
 
 
 def size(audit: Audit, part: Part) -> int:
@@ -256,9 +280,13 @@ def size(audit: Audit, part: Part) -> int:
     return total
 
 
-def test_index(root: Path) -> tuple[NDArray[np.int64], str]:
-    audit = checked_audit(audit_bytes(root))
-    with np.load(checked_split(root, Part.TEST, audit), allow_pickle=False) as fields:
+def test_index(root: Path, *, audit: Audit | None = None) -> tuple[NDArray[np.int64], str]:
+    if audit is None:
+        audit = checked_audit(audit_bytes(root))
+    with (
+        checked_split(root, Part.TEST, audit) as stream,
+        np.load(stream, allow_pickle=False) as fields,
+    ):
         if fields.files != ["groups"]:
             raise PipelineError(Reason.INVALID_COHORT)
         groups = fields["groups"]
@@ -297,11 +325,12 @@ def check_labels(labels: Tensor) -> None:
         raise PipelineError(Reason.INVALID_COHORT)
 
 
-def development(root: Path, part: Part) -> fit.Tensors:
+def development(root: Path, part: Part, *, audit: Audit | None = None) -> fit.Tensors:
     if not isinstance(part, Part) or part is Part.TEST:
         raise PipelineError(Reason.NON_DEVELOPMENT_DATA)
-    audit = checked_audit(audit_bytes(root))
-    with np.load(checked_split(root, part, audit), allow_pickle=False) as fields:
+    if audit is None:
+        audit = checked_audit(audit_bytes(root))
+    with checked_split(root, part, audit) as stream, np.load(stream, allow_pickle=False) as fields:
         if fields.files != ["fields", "labels"]:
             raise PipelineError(Reason.INVALID_COHORT)
         x = torch.from_numpy(fields["fields"])

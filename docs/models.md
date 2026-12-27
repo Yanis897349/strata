@@ -2,6 +2,8 @@
 
 Strata trains on a GPU by default and exports two independent CPU graphs.
 [View v1](view-v1.md) screens the image and projection.
+[View v2](view-v2.md) missed its release targets. It runs only in the
+research pipeline and the private comparison probe.
 [Quality v1](quality-v1.md) contains separate
 inspiration and rotation estimators. Each model card describes its intended
 use, training choices, evidence and limitations. Read the [dataset guide](datasets.md)
@@ -20,6 +22,12 @@ local volume outside cloud sync. Use an owner-only run directory outside
 all Git checkouts. Only one command can hold the directory lock at a time.
 Keep checkpoints and run records private. Never open untrusted checkpoints.
 The desktop uses only pinned ONNX files.
+
+Keep verified archives and split files immutable, including files shared
+by hard links between runs. [Readers](../training/artifact.py) hash the
+open file and rewind the same handle for decoding. A replacement at the
+original path cannot redirect that read. A size or modification time
+change during streaming invalidates the result.
 
 ## Check the pipeline
 
@@ -55,7 +63,7 @@ python -ISB -m unittest discover -s training -p test_artifact.py
 
 ## Choose a training device
 
-Both `fit` and `view fit` accept `--device auto|mps|cuda|cpu`. The default
+`fit`, `view fit` and `view2 fit` accept `--device auto|mps|cuda|cpu`. The default
 (`auto`) requires MPS on Apple Silicon or CUDA on an NVIDIA GPU. The CLI
 prints the resolved device before fitting. Training requires deterministic
 FP32 execution with autocast disabled. Missing hardware, unsupported operations
@@ -64,7 +72,11 @@ and insufficient device memory stop the fit. There is no CPU retry.
 - **Apple Silicon** uses the native macOS PyTorch wheel. Leave the
   [MPS options](https://docs.pytorch.org/docs/2.16/mps_environment_variables.html)
   `PYTORCH_ENABLE_MPS_FALLBACK`, `PYTORCH_MPS_FAST_MATH` and
-  `PYTORCH_MPS_PREFER_METAL` unset. MPS fallback warnings stop training.
+  `PYTORCH_MPS_PREFER_METAL` unset before starting Python. In the pinned
+  wheel, even `PYTORCH_MPS_PREFER_METAL=0` changed the first epoch of a
+  [matched replay](view-v2.md#reproduction-and-cpu-verification). The
+  [training guard](../training/execution.py) rejects any value for that
+  variable. MPS fallback warnings stop training.
   The training kernels use contiguous NCHW tensors because channels-last
   convolution backward can abort on Metal.
 - **NVIDIA** uses the first visible GPU. Set `CUDA_VISIBLE_DEVICES` before
@@ -84,9 +96,11 @@ Archive decoding, the split audit and the view cache use host memory.
 The development tensors, random permutations, augmentation, both forward
 passes, losses, gradients and AdamW moments stay on the selected device.
 The view training and selection tensors alone need about 3 GiB, before
-activations and temporary storage. Freeze, calibration, ONNX export, parity,
-evaluation and benchmarking use the CPU. They never select a training GPU.
-The desktop still runs the pinned graphs offline with RTen.
+activations and temporary storage. Each process loads its own tensors.
+On a Mac with limited unified memory, run audits and fits one at a time
+across run directories. Freeze, calibration, ONNX export, parity, evaluation
+and benchmarking use the CPU. They never select a training GPU. The desktop
+still runs the pinned graphs offline with RTen.
 
 ### Recover a fit
 
@@ -100,7 +114,7 @@ Recovery checks the archive checksums and tensors, reconstructs the schedule
 and restores the random streams before the next shuffle. A completed fit
 refuses to overwrite its weights.
 
-Both fits in a run must use the same device, hardware, precision, software
+All fits in a run must use the same device, hardware, precision, software
 environment (including the full PyTorch build), configuration, source hashes
 and Git revision when available. Each fit checks its partner's saved settings
 before loading development tensors, even if the partner was interrupted.
@@ -151,6 +165,8 @@ python training/run.py --root "$view" view freeze
    indices and integrity hashes. It contains no test tensors. Each consumer
    verifies its file digest, layout and row count before using a partition.
 2. Fit both resolutions on the [same device](#choose-a-training-device).
+   For an exact replay of the published v1 run, append `--device cpu` to
+   both fit commands.
    Freeze selects one checkpoint, sets temperatures and
    decision thresholds, tests sensitivity to hidden corners and altered
    orientation, and fixes the PA/AP comparisons. The held-out labels never
@@ -204,8 +220,14 @@ It distinguishes two kinds of evidence.
   only the published audit digest to check the original validation pin.
   Both runs must match `reproduction_sha256`, which covers the split hashes,
   counts, test-stream digest, training settings, histories, checkpoints,
-  calibration, decisions and graph. Only separately checked source provenance
-  and its references, plus the Git revision, are omitted from this comparison.
+  calibration, decisions and graph. It omits the Git revision, independently
+  checked source hashes and references to those hashes.
+
+The published v1 records predate device selection. The verifier checks the
+full execution record before comparing a new run with the historical proof.
+Only host CPU FP32 matches the implicit device in that proof. The current
+record still includes the device, hardware and precision. V2 binds all
+three in its proof.
 
 Neither the published archive nor a reproduction that needs the original
 audit digest substituted can authorize another held-out evaluation. For a
@@ -214,6 +236,145 @@ requires current records and the exact reviewed audit. It validates the
 group index before inference and publishes the aggregate report only after
 verifying the full test stream. It refuses to replace an existing report.
 Never tune against those results.
+
+## Reproduce the view v2 experiment
+
+Read the [source terms](datasets.md#data-used-for-view-v2) and
+[training experiments](view-v2-experiments.md) before acquiring data.
+Use a new directory for each fit series. Allow about 65 GiB per development
+run including the audit cache, plus about 55 GiB for the independent
+releases. Allow extra space for environments, working files and archive
+construction. Development and evaluation are independent of the installed
+desktop weights.
+
+With the same POSIX prerequisites as view v1, run from the repository root.
+
+```sh
+umask 077
+parent="$HOME/.local/share/strata-research"
+mkdir -p "$parent"
+candidate=$(mktemp -d "$parent/view-v2.XXXXXXXX")
+uv venv --python 3.14.7 "$candidate/env"
+. "$candidate/env/bin/activate"
+uv pip install --only-binary :all: -r training/requirements.txt \
+    -r training/view/requirements.txt -r training/view2/requirements.txt
+uv pip check
+python training/run.py --root "$candidate" view2 fetch
+python training/run.py --root "$candidate" view2 audit
+```
+
+Check the [cohort counts](view-v2.md#cohorts) before starting. The extra
+PA and AP releases go through the same global duplicate and group audit as
+the original data. The [reader](../training/view2/development.py) reserves
+every Aachen test subject from the verified stream, including rejected
+images, before checking the six training shards. It checks the source of
+each label before dropping its identifiers. Training, selection and
+calibration use the included counts from the same audit that authenticates
+the split files. Only the two explicit acquisition commands, `view2 fetch`
+and `view2 fetch-external`, need network access after setup.
+
+```sh
+(
+  set -e
+  for arm in standard augmented compact consistent
+  do
+    python training/run.py --root "$candidate" view2 fit "$arm" --device mps
+  done
+  python training/run.py --root "$candidate" view2 freeze
+)
+```
+
+Repeat through freeze in an independent private directory on the same
+hardware, software and Git revision. Set `replay` to that directory. The comparison
+below exits on the first difference without printing file contents.
+
+```sh
+(
+  set -e
+  for name in audit.json TRAIN.npz SELECT.npz CALIBRATE.npz TEST.npz
+  do
+    cmp -s "$candidate/view-cohort/$name" "$replay/view-cohort/$name"
+  done
+  for arm in standard augmented compact consistent
+  do
+    for suffix in json pt
+    do
+      cmp -s "$candidate/view2-$arm.$suffix" "$replay/view2-$arm.$suffix"
+    done
+  done
+  cmp -s "$candidate/view2-frozen.json" "$replay/view2-frozen.json"
+  cmp -s "$candidate/view-v2.onnx" "$replay/view-v2.onnx"
+  echo "Both v2 runs match."
+)
+```
+
+### Verify a frozen v2 candidate
+
+The [verifier](../training/view2/publish.py) binds the exact freeze record,
+four ordered training records, split audit, validation report and graph.
+Even an unused checkpoint must have its reviewed digest. The reproduction
+digest excludes the revision and source hashes checked separately. Only an
+exact archived record set can use historical sources for generated checks.
+A new run needs current sources and must reproduce the scientific results.
+
+Build the private comparison example with its additional contract. Run
+the following commands with the reviewed private run or an exact
+reproduction. The [v2 contract](../training/view2/view-v2.json) pins
+a single network with four shared-weight passes and its own PA threshold.
+Test the [decision boundaries](../training/view2/view-v2-cases.json) in
+both languages. The probe never installs either model. Python reads
+the same research contract as the Rust comparison feature and supplies
+the absolute graph path over `STRATA_VIEW_MODEL`. The opt-in probe
+requires that path even when a file with the expected name is in the
+desktop model directory. There is no v2 install command. The desktop
+still accepts only view v1 for screening.
+
+```sh
+cargo build --locked --release -p strata-core --example check_quality --features view-comparison
+python training/run.py --root "$candidate" view2 verify
+/usr/bin/time -l python training/run.py --root "$candidate" view2 bench
+STRATA_VIEW_MODEL="$candidate/view-v2.onnx" /usr/bin/time -l target/release/examples/check_quality bench-view2
+```
+
+### Verify the sealed comparison
+
+The [external results](view-v2.md#external-results) are final. To check
+the original private comparison, set `holdout` to the directory containing
+its report, external audit and group index. The [verifier](../training/view2/study.py)
+authenticates all three files, the development audit identity and the two
+model contracts. It checks each reported graph digest against its contract.
+The contracts also fix the thresholds used outside the graphs. This check
+needs only the Python standard library. It never reads images or weights,
+generates predictions or writes to the report.
+
+```sh
+python -EBS training/run.py --root "$holdout" view2 verify-report
+```
+
+The following steps document acquisition and audit for reproducibility. These sources
+cannot supply an independent test of a successor. The
+[audit](../training/view2/external.py) verifies all input hashes, checks
+against prior development and regression images and
+fixes the order and group membership without predicting. It stores only
+aggregate counts, digests and private group indices.
+
+```sh
+python training/run.py --root "$candidate" view2 fetch-external
+python training/run.py --root "$candidate" view2 audit-external
+```
+
+Review the aggregate audit, both model contracts and evaluation code before
+any comparison. The [evaluation record](../training/view2/evaluation.json)
+binds the SHA-256 digests of both contract files to the audit.
+Only a new reviewed record for fresh institutions with `report_sha256`
+set to JSON `null` can authorize one run of
+`view2 evaluate --baseline "$view"`, where `view` is the reviewed private
+v1 archive. The comparison checks the original cohort against v2's retained
+fields and regression index. It compares both graphs on the new sources
+and runs v2 alone on the historical regression set. Results are published
+only after both streams and both probes finish successfully. An existing
+report or a published report digest closes the test. Do not reopen it for
+model selection, calibration or a revised analysis.
 
 ## Quality v1 reference run
 

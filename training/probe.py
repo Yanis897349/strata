@@ -33,10 +33,18 @@ class Pipe:
     stdin: IO[bytes]
     stdout: IO[bytes]
 
+    def send(self, blob: bytes) -> None:
+        # A zero length ends the session. The reader rejects frames over the file limit.
+        if not 0 < len(blob) <= preprocess.IMAGE_RULES.max_bytes:
+            raise PipelineError(Reason.FILE_LENGTH)
+        self.stdin.write(len(blob).to_bytes(4, "little"))
+        self.stdin.write(blob)
+        self.stdin.flush()
+
 
 def handshake(pipe: Pipe, view: ViewContract | None = None) -> None:
     """An old probe may pass the fixtures while using different eligibility rules."""
-    pipe.stdin.write(b"SQA3" if view is None else b"SVW1")
+    pipe.stdin.write(b"SQA3" if view is None else view.profile.protocol)
     pipe.stdin.flush()
     expected = CONTRACT.export.source_sha256 + preprocess.IMAGE_RULES.source_sha256
     if view is not None:
@@ -55,8 +63,7 @@ def compare(
     ):
         raise PipelineError(Reason.COMPARISON_SHAPE)
     expected_decisions = measurements.signals(expected[None])[0]
-    pipe.stdin.write(len(blob).to_bytes(4, "little") + blob)
-    pipe.stdin.flush()
+    pipe.send(blob)
     response = pipe.stdout.read(RESPONSE.size)
     if len(response) != RESPONSE.size:
         raise PipelineError(Reason.SHORT_RESPONSE)

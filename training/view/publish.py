@@ -1,5 +1,6 @@
 """Freeze once after selection. A separately reviewed pin authorizes inference."""
 
+import platform
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 from torch import Tensor
 
 import artifact
-import checkpoint
+import execution
 import fit
 import release
 from contract import json_object
@@ -15,8 +16,7 @@ from errors import PipelineError, Reason
 from view import cohort, contract, controls, fitting, model, scoring
 from view.sources import Label, Part
 
-SOURCES = (
-    *fitting.SOURCES,
+PUBLICATION_SOURCES = (
     *release.PUBLICATION_SOURCES,
     "view/controls.py",
     "view/scoring.py",
@@ -25,35 +25,38 @@ SOURCES = (
 )
 
 
-def records(root: Path) -> dict[int, bytes]:
-    return {side: artifact.read_file(root / f"{name}.json") for side, name in fitting.NAMES.items()}
+SOURCES = (*fitting.BASELINE.sources, *PUBLICATION_SOURCES)
 
 
 @dataclass(frozen=True, slots=True)
 class Selection:
     side: int
-    results: dict[str, tuple[float, str]]
-    audit_sha256: str
-    training_sha256: dict[str, str]
-    audit: cohort.Audit
-    runs: list[dict[str, object]]
+    series: fitting.Verified[int]
+
+    @property
+    def results(self) -> dict[str, tuple[float, str]]:
+        return {str(side): result for side, result in self.series.results.items()}
 
     @property
     def checkpoint(self) -> str:
-        return self.results[str(self.side)][1]
+        return self.series.results[self.side][1]
 
     def reproduction(self, graph: str, validation: dict[str, object]) -> str:
-        # Only source provenance and the hashes that transitively include it
-        # vary across revisions. Check those separately against actual files.
-        config = {k: v for k, v in self.audit["settings"].items() if k != "code"}
+        # The v1 proof predates accelerator support. Its implicit runtime was
+        # host CPU FP32, with the host platform already bound by the audit.
+        # A modern run must pass full execution checks before this projection.
+        cpu = execution.Record(device="cpu", hardware=platform.machine(), precision="float32")
+        histories = []
+        for run in self.series.histories.values():
+            history = run.copy()
+            if history.get("execution") == cpu:
+                del history["execution"]
+            histories.append(history)
         return artifact.digest(
             {
                 "sha256": graph,
-                "audit": self.audit | {"settings": config},
-                "training": [
-                    {k: v for k, v in run.items() if k not in ("audit", "code", "revision")}
-                    for run in self.runs
-                ],
+                "audit": self.series.splits,
+                "training": histories,
                 "validation": {k: v for k, v in validation.items() if k != "audit_sha256"},
             }
         )
@@ -63,16 +66,9 @@ def select(
     root: Path, audit_bytes: bytes, training: dict[int, bytes], *, published: bool = False
 ) -> Selection:
     """Reconstruct the first minimum for each fit, then select by loss and resolution."""
-    audit = cohort.checked_audit(audit_bytes, published=published)
-    audit_sha256 = sha256(audit_bytes).hexdigest()
-    runs = {side: json_object(training[side], Reason.TRAINING_RECORD) for side in contract.SIDES}
-    checked = fitting.plan(audit_sha256).results(runs, published=published)
-    for side, (_, digest) in checked.items():
-        checkpoint.verified_bytes(root / f"{fitting.NAMES[side]}.pt", digest)
-    results = {str(side): result for side, result in checked.items()}
-    hashes = {str(side): sha256(blob).hexdigest() for side, blob in training.items()}
-    best = min(checked, key=lambda s: (checked[s][0], s))
-    return Selection(best, results, audit_sha256, hashes, audit, list(runs.values()))
+    series = fitting.BASELINE.verify(root, audit_bytes, training, published=published)
+    best = min(series.results, key=lambda s: (series.results[s][0], s))
+    return Selection(best, series)
 
 
 @dataclass(frozen=True)
@@ -83,7 +79,7 @@ class Reviewed:
     control_cutoffs: dict[str, float]
 
     def load(self, root: Path) -> model.Screen:
-        net = fitting.load(root, self.side, self.checkpoint)
+        net = fitting.BASELINE.load(root, self.side, self.checkpoint)
         return model.Screen(net, self.temperatures).eval()
 
 
@@ -102,9 +98,7 @@ def stress_tests(
         return scoring.decisions(scores, rules)
 
     masked = fields.clone()
-    for r in model.CORNERS:
-        for c in model.CORNERS:
-            masked[:, :, r, c] = 0
+    model.clear_corners_(masked)
     choices = predict(masked)
     # Projection is unchanged by rotating an image. The quality model still
     # needs the original presentation, which this screen cannot guarantee.
@@ -133,10 +127,10 @@ def freeze(root: Path) -> dict[str, object]:
     if destination.exists(follow_symlinks=False):
         raise FileExistsError
     fitting.CONFIG.configure_cpu()
-    audit, training = cohort.audit_bytes(root), records(root)
+    audit, training = cohort.audit_bytes(root), fitting.BASELINE.read(root)
     selected = select(root, audit, training)
-    net = fitting.load(root, selected.side, selected.checkpoint)
-    x, y = cohort.development(root, Part.CALIBRATE)
+    net = fitting.BASELINE.load(root, selected.side, selected.checkpoint)
+    x, y = cohort.development(root, Part.CALIBRATE, audit=selected.series.audit)
     logits = fitting.logits(net, x)
     temp = scoring.temperatures(logits, y)
     screen = model.Screen(net, temp).eval()
@@ -145,12 +139,12 @@ def freeze(root: Path) -> dict[str, object]:
     rules = scoring.calibrate(scores, labels)
     decisions = scoring.decisions(scores, rules)
     validation: dict[str, object] = {
-        "audit_sha256": selected.audit_sha256,
+        "audit_sha256": selected.series.audit_sha256,
         "selection": selected.results,
         "side": selected.side,
         "temperatures": temp,
         "thresholds": asdict(rules),
-        "control_cutoffs": controls.calibrate(root, x, labels, scores),
+        "control_cutoffs": controls.calibrate(root, x, labels, scores, audit=selected.series.audit),
         "before": scoring.calibration(labels, logits.sigmoid().numpy()),
         "after": scoring.calibration(labels, scores),
         "decisions": scoring.counts(labels, decisions),
@@ -165,7 +159,7 @@ def freeze(root: Path) -> dict[str, object]:
         "sha256": graph_sha256,
         "validation_sha256": artifact.digest(validation),
         "validation": validation,
-        "training": selected.training_sha256,
+        "training": selected.series.training_sha256,
         "code": fit.provenance(SOURCES),
         "environment": fit.environment(),
     }
@@ -182,9 +176,11 @@ def freeze(root: Path) -> dict[str, object]:
 
 
 def reviewed(root: Path, pin: contract.ViewContract, *, require_current: bool = False) -> Reviewed:
+    if pin.profile.version != "v1":
+        raise PipelineError(Reason.INVALID_CONTRACT)
     blob = artifact.read_file(root / "view-frozen.json")
     record = json_object(blob, Reason.FROZEN_RUN_CHANGED)
-    training = records(root)
+    training = fitting.BASELINE.read(root)
     audit = cohort.audit_bytes(root)
     identity = artifact.records_digest(blob, *training.values(), audit)
     published = identity == pin.published_records_sha256
@@ -192,17 +188,19 @@ def reviewed(root: Path, pin: contract.ViewContract, *, require_current: bool = 
         raise PipelineError(Reason.SOURCES_CHANGED)
     selected = select(root, audit, training, published=published)
     # Substituting a historical audit digest is valid only for generated checks.
-    if require_current and (published or selected.audit_sha256 != pin.published_audit_sha256):
+    if require_current and (
+        published or selected.series.audit_sha256 != pin.published_audit_sha256
+    ):
         raise PipelineError(Reason.ARCHIVED_EVALUATION)
     validation = record.get("validation")
     if (
         record.keys()
         != {"sha256", "validation_sha256", "validation", "training", "code", "environment"}
-        or record["training"] != selected.training_sha256
+        or record["training"] != selected.series.training_sha256
         or record["environment"] != fit.environment()
         or record["sha256"] != pin.export.sha256
         or not isinstance(validation, dict)
-        or validation.get("audit_sha256") != selected.audit_sha256
+        or validation.get("audit_sha256") != selected.series.audit_sha256
         or record["validation_sha256"] != artifact.digest(validation)
         or validation.get("thresholds") != asdict(pin.thresholds)
         or type(validation.get("side")) is not int
@@ -215,7 +213,7 @@ def reviewed(root: Path, pin: contract.ViewContract, *, require_current: bool = 
     # reproduction digest binds every split, history and decision in both runs.
     original = validation | {"audit_sha256": pin.published_audit_sha256}
     if (
-        (published and selected.audit_sha256 != pin.published_audit_sha256)
+        (published and selected.series.audit_sha256 != pin.published_audit_sha256)
         or artifact.digest(original) != pin.validation_sha256
         or selected.reproduction(pin.export.sha256, validation) != pin.reproduction_sha256
     ):

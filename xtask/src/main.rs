@@ -26,6 +26,8 @@ fn main() -> Result<()> {
             "--locked",
             "--workspace",
             "--all-targets",
+            "--features",
+            "strata-core/view-comparison",
             "--",
             "-D",
             "warnings",
@@ -41,6 +43,17 @@ fn main() -> Result<()> {
             "warnings",
         ],
         &["test", "--locked", "--workspace"],
+        // Test the opt-in parity protocol separately from the default desktop build.
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "strata-core",
+            "--example",
+            "check_quality",
+            "--features",
+            "view-comparison",
+        ],
         // Tests enable GPUI's test-support feature. Also link the real app.
         &["build", "--locked", "--bin", "strata"],
     ] {
